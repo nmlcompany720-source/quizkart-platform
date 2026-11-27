@@ -17,6 +17,7 @@ import { Question, QuizAttemptResult, DailyPrizeItem } from '../types';
 import { soundFx } from '../utils/audio';
 import { safeCopyToClipboard } from '../utils/clipboard';
 import { getQuestionCorrectIndex } from '../utils/questionPoolManager';
+import { getLocalizedQuestionContent } from '../utils/questionLocalization';
 import { contestBackend } from '../backend/contestEngine';
 
 export const PAYOUT_STATUS_OPTIONS: readonly string[] = [
@@ -46,10 +47,231 @@ export function getAttemptPayoutMessage(attempt?: Partial<QuizAttemptResult> | n
   return PAYOUT_STATUS_OPTIONS[hash % PAYOUT_STATUS_OPTIONS.length];
 }
 
+export const NON_WINNER_PAYOUT_MESSAGE =
+  'You did not win this contest. Your score has been saved successfully. Participate in the next quiz to improve your ranking.';
+
+export function doesRecordBelongToResultUser(
+  record: { ownerUid?: string; entryId?: string } | null | undefined,
+  result: Partial<QuizAttemptResult> | null | undefined
+): boolean {
+  if (!record || !result) return false;
+  const recOwner = String(record.ownerUid || '').trim();
+  const resOwner = String(result.ownerUid || '').trim();
+  const resUserId = String(result.userId || '').trim();
+  const resEmail = String(result.userEmail || '').trim().toLowerCase();
+  const resEmailUid = resEmail ? `usr-${resEmail.replace(/[^a-zA-Z0-9]/g, '_')}` : '';
+
+  if (recOwner) {
+    if (resOwner && (recOwner === resOwner || recOwner === resOwner.replace(/^usr-/, ''))) return true;
+    if (resUserId && (recOwner === resUserId || recOwner === resUserId.replace(/^usr-/, ''))) return true;
+    if (
+      resEmail &&
+      (recOwner.toLowerCase() === resEmail ||
+        recOwner.toLowerCase() === resEmailUid ||
+        recOwner.toLowerCase() === resEmail.replace(/[^a-zA-Z0-9]/g, '_'))
+    ) {
+      return true;
+    }
+    // Reject mismatched owner even if entryId collides across devices (e.g. ENTRY-001)
+    if (resOwner || resUserId || resEmail) return false;
+  }
+
+  return Boolean(result.entryId && record.entryId === result.entryId);
+}
+
+export type PayoutBannerMode =
+  | 'disqualified'
+  | 'product_winner'
+  | 'confirmed_winner'
+  | 'provisional_winner'
+  | 'non_winner'
+  | 'pending_evaluation';
+
+export interface PayoutBannerResolution {
+  isSettled: boolean;
+  actualCreditedPrize: number;
+  provisionalPrize: number;
+  isProductWinner: boolean;
+  isConfirmedWinner: boolean;
+  isConfirmedNonWinner: boolean;
+  isPendingSettlement: boolean;
+  showGreenMessage: boolean;
+  badgeText: 'FAILED' | 'Completed' | 'Pending';
+  mode: PayoutBannerMode;
+  message: string;
+}
+
+export function resolvePayoutBannerState(
+  result: Partial<QuizAttemptResult>,
+  liveEntries: Array<{
+    entryId: string;
+    ownerUid: string;
+    isActive?: boolean;
+    isValid?: boolean;
+    status?: string;
+    projectedPrizeRupees?: number;
+    settledPrizeRupees?: number;
+    settlementStatus?: string;
+  }> = [],
+  disbursements: Array<{ ownerUid: string; entryId: string; rank: number; prizeRupees: number }> = [],
+  isBackendContestSettled: boolean = false
+): PayoutBannerResolution {
+  const isSettled =
+    result.settlementStatus === 'settled' ||
+    isBackendContestSettled ||
+    (result.finalPrizeRupees !== undefined && result.finalPrizeRupees > 0);
+
+  const validEntries = liveEntries.filter(
+    e => (e.isActive !== false && e.isValid !== false && (e.status === undefined || e.status === 'active')) || e.settlementStatus === 'settled'
+  );
+  const matchingEntry =
+    validEntries.find(e => result.entryId && e.entryId === result.entryId && doesRecordBelongToResultUser(e, result)) ||
+    validEntries.find(e => doesRecordBelongToResultUser(e, result));
+
+  const matchingDisbursement =
+    disbursements.find(d => result.entryId && d.entryId === result.entryId && doesRecordBelongToResultUser(d, result)) ||
+    disbursements.find(d => doesRecordBelongToResultUser(d, result));
+
+  let actualCreditedPrize = 0;
+  if (!result.securityBreached) {
+    if (matchingDisbursement && matchingDisbursement.prizeRupees > 0) {
+      actualCreditedPrize = matchingDisbursement.prizeRupees;
+    } else if (result.finalPrizeRupees !== undefined && result.finalPrizeRupees > 0) {
+      actualCreditedPrize = result.finalPrizeRupees;
+    } else if (result.settlementStatus === 'settled' && result.rewardAmount && result.rewardAmount > 0) {
+      actualCreditedPrize = result.rewardAmount;
+    } else if (result.settlementStatus === 'settled' && result.rewardWon && typeof result.rewardWon === 'string') {
+      const m = result.rewardWon.match(/₹\s*(\d+)/);
+      if (m) actualCreditedPrize = parseInt(m[1], 10);
+    }
+  }
+
+  let provisionalPrize = 0;
+  if (!result.securityBreached && !isSettled) {
+    if (matchingEntry) {
+      // Live authoritative prize slot takes precedence over stale attempt snapshot
+      provisionalPrize = Math.max(0, Number(matchingEntry.projectedPrizeRupees ?? 0));
+    } else if (result.provisionalPrizeRupees !== undefined) {
+      provisionalPrize = Math.max(0, Number(result.provisionalPrizeRupees));
+    } else if (result.rewardAmount && result.rewardAmount > 0) {
+      provisionalPrize = Number(result.rewardAmount);
+    }
+  }
+
+  const isRank1 = !result.securityBreached && result.rank === 1;
+  const isProductWinner =
+    isRank1 &&
+    result.rewardType === 'product' &&
+    ((result.rewardAmount || 0) > 0 ||
+      (result.finalPrizeRupees || 0) > 0 ||
+      (result.provisionalPrizeRupees || 0) > 0 ||
+      (matchingEntry?.projectedPrizeRupees || 0) > 0);
+
+  if (result.securityBreached) {
+    return {
+      isSettled,
+      actualCreditedPrize: 0,
+      provisionalPrize: 0,
+      isProductWinner: false,
+      isConfirmedWinner: false,
+      isConfirmedNonWinner: false,
+      isPendingSettlement: false,
+      showGreenMessage: false,
+      badgeText: 'FAILED',
+      mode: 'disqualified',
+      message: 'Your attempt was disqualified due to a security violation.'
+    };
+  }
+
+  if (isProductWinner) {
+    return {
+      isSettled,
+      actualCreditedPrize,
+      provisionalPrize,
+      isProductWinner: true,
+      isConfirmedWinner: isSettled,
+      isConfirmedNonWinner: false,
+      isPendingSettlement: !isSettled,
+      showGreenMessage: true,
+      badgeText: isSettled ? 'Completed' : 'Pending',
+      mode: 'product_winner',
+      message: '1st Rank Winner Reward'
+    };
+  }
+
+  if (isSettled && actualCreditedPrize > 0) {
+    return {
+      isSettled: true,
+      actualCreditedPrize,
+      provisionalPrize: 0,
+      isProductWinner: false,
+      isConfirmedWinner: true,
+      isConfirmedNonWinner: false,
+      isPendingSettlement: false,
+      showGreenMessage: true,
+      badgeText: 'Completed',
+      mode: 'confirmed_winner',
+      message: `Congratulations, You Won ₹${actualCreditedPrize}`
+    };
+  }
+
+  if (!isSettled && provisionalPrize > 0) {
+    return {
+      isSettled: false,
+      actualCreditedPrize: 0,
+      provisionalPrize,
+      isProductWinner: false,
+      isConfirmedWinner: false,
+      isConfirmedNonWinner: false,
+      isPendingSettlement: true,
+      showGreenMessage: true,
+      badgeText: 'Pending',
+      mode: 'provisional_winner',
+      message: `Congratulations! Your Current Provisional Prize Is ₹${provisionalPrize}. ${getAttemptPayoutMessage(result)}`
+    };
+  }
+
+  const hasDeterminedZeroPrize =
+    isSettled ||
+    (matchingEntry !== undefined && (matchingEntry.projectedPrizeRupees ?? 0) === 0) ||
+    result.provisionalPrizeRupees === 0;
+
+  if (hasDeterminedZeroPrize) {
+    return {
+      isSettled,
+      actualCreditedPrize: 0,
+      provisionalPrize: 0,
+      isProductWinner: false,
+      isConfirmedWinner: false,
+      isConfirmedNonWinner: true,
+      isPendingSettlement: !isSettled,
+      showGreenMessage: false,
+      badgeText: isSettled ? 'Completed' : 'Pending',
+      mode: 'non_winner',
+      message: NON_WINNER_PAYOUT_MESSAGE
+    };
+  }
+
+  return {
+    isSettled: false,
+    actualCreditedPrize: 0,
+    provisionalPrize: 0,
+    isProductWinner: false,
+    isConfirmedWinner: false,
+    isConfirmedNonWinner: false,
+    isPendingSettlement: true,
+    showGreenMessage: false,
+    badgeText: 'Pending',
+    mode: 'pending_evaluation',
+    message: 'Contest in progress · Final result & settlement pending'
+  };
+}
+
 interface QuizResultProps {
   result: QuizAttemptResult;
   questions: Question[];
   todayPrize: DailyPrizeItem;
+  language?: 'English' | 'Hindi';
   onViewLeaderboard: () => void;
   onRetakeOrHome: () => void;
   onRejoinContest?: () => void;
@@ -59,6 +281,7 @@ export const QuizResult: React.FC<QuizResultProps> = ({
   result,
   questions,
   todayPrize,
+  language,
   onViewLeaderboard,
   onRetakeOrHome,
   onRejoinContest
@@ -66,14 +289,36 @@ export const QuizResult: React.FC<QuizResultProps> = ({
   const [showDetailedReview, setShowDetailedReview] = useState<boolean>(true);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [, setSettlementTick] = useState<number>(0);
+  const [activeLanguage, setActiveLanguage] = useState<'English' | 'Hindi'>(() => {
+    if (language === 'Hindi' || language === 'English') return language;
+    try {
+      const saved = localStorage.getItem('quizkart_selected_language') || sessionStorage.getItem('quizkart_selected_language');
+      if (saved === 'Hindi' || saved === 'English') return saved;
+    } catch {}
+    return 'English';
+  });
+
+  useEffect(() => {
+    if (language === 'Hindi' || language === 'English') {
+      setActiveLanguage(language);
+    }
+  }, [language]);
 
   useEffect(() => {
     const handleSettlementSync = () => setSettlementTick(t => t + 1);
+    const handleLangSync = (e: Event) => {
+      const detailLang = (e as CustomEvent)?.detail?.language;
+      if (detailLang === 'Hindi' || detailLang === 'English') {
+        setActiveLanguage(detailLang);
+      }
+    };
     window.addEventListener('quizkart_attempts_updated', handleSettlementSync);
     window.addEventListener('quizkart_profile_updated', handleSettlementSync);
+    window.addEventListener('quizkart_language_changed', handleLangSync);
     return () => {
       window.removeEventListener('quizkart_attempts_updated', handleSettlementSync);
       window.removeEventListener('quizkart_profile_updated', handleSettlementSync);
+      window.removeEventListener('quizkart_language_changed', handleLangSync);
     };
   }, []);
 
@@ -205,71 +450,29 @@ export const QuizResult: React.FC<QuizResultProps> = ({
     }
   };
 
-  const isSettled = result.settlementStatus === 'settled' || 
-    (result.finalPrizeRupees !== undefined && result.finalPrizeRupees > 0) ||
-    (result.contestId ? contestBackend.isContestSettled(result.contestId) : false);
-
-  const actualCreditedPrize = React.useMemo(() => {
-    // 1. Authoritative finalPrizeRupees if already set on attempt
-    if (result.finalPrizeRupees !== undefined && result.finalPrizeRupees > 0) {
-      return result.finalPrizeRupees;
-    }
-    // 2. rewardAmount if attempt is settled
-    if (result.settlementStatus === 'settled' && result.rewardAmount && result.rewardAmount > 0) {
-      return result.rewardAmount;
-    }
-    // 3. Authoritative backend settlement record for this contest & user
-    if (result.contestId && contestBackend.isContestSettled(result.contestId)) {
-      const disbursements = contestBackend.getContestDisbursements(result.contestId);
-      const match = disbursements.find(d => 
-        (result.entryId && d.entryId === result.entryId) ||
-        (result.ownerUid && (d.ownerUid === result.ownerUid || d.ownerUid === result.ownerUid.replace(/^usr-/, ''))) ||
-        (result.userId && (d.ownerUid === result.userId || d.ownerUid === result.userId.replace(/^usr-/, ''))) ||
-        (result.userEmail && d.ownerUid && d.ownerUid.toLowerCase().includes(result.userEmail.replace(/[^a-zA-Z0-9]/g, '_')))
-      );
-      if (match && match.prizeRupees > 0) return match.prizeRupees;
-    }
-    if (result.rewardWon && typeof result.rewardWon === 'string' && (result.settlementStatus === 'settled' || (result.finalPrizeRupees !== undefined && result.finalPrizeRupees > 0))) {
-      const match = result.rewardWon.match(/₹\s*(\d+)/);
-      if (match) return parseInt(match[1], 10);
-    }
-    return 0;
-  }, [result]);
-
   const payoutMessage = React.useMemo(() => {
     return getAttemptPayoutMessage(result);
   }, [result.payoutMessage, result.entryId, result.attemptId]);
 
-  const provisionalPrize = React.useMemo(() => {
-    // 1. Explicit provisionalPrizeRupees on attempt
-    if (result.provisionalPrizeRupees !== undefined && result.provisionalPrizeRupees > 0) {
-      return result.provisionalPrizeRupees;
-    }
-    // 2. Authoritative backend entry projectedPrizeRupees
-    if (result.contestId) {
-      const entries = contestBackend.getContestEntries(result.contestId);
-      const match = entries.find(e => 
-        (result.entryId && e.entryId === result.entryId) ||
-        (result.ownerUid && (e.ownerUid === result.ownerUid || e.ownerUid === result.ownerUid.replace(/^usr-/, ''))) ||
-        (result.userId && (e.ownerUid === result.userId || e.ownerUid === result.userId.replace(/^usr-/, ''))) ||
-        (result.userEmail && e.ownerUid && e.ownerUid.toLowerCase().includes(result.userEmail.replace(/[^a-zA-Z0-9]/g, '_')))
-      );
-      if (match && match.projectedPrizeRupees !== undefined && match.projectedPrizeRupees > 0) {
-        return match.projectedPrizeRupees;
-      }
-    }
-    // 3. Fallback from rewardAmount if active
-    if (!isSettled && result.rewardAmount && result.rewardAmount > 0) {
-      return result.rewardAmount;
-    }
-    return 0;
-  }, [result, isSettled]);
+  const payoutState = React.useMemo(() => {
+    const contestKey = result.contestId || result.competitionId || '';
+    const liveEntries = contestKey ? contestBackend.getContestEntries(contestKey) : [];
+    const isBackendSettled = contestKey ? contestBackend.isContestSettled(contestKey) : false;
+    const disbursements = isBackendSettled && contestKey ? contestBackend.getContestDisbursements(contestKey) : [];
+    return resolvePayoutBannerState(result, liveEntries, disbursements, isBackendSettled);
+  }, [result]);
 
+  const {
+    isSettled,
+    actualCreditedPrize,
+    provisionalPrize,
+    isProductWinner,
+    isConfirmedWinner,
+    isPendingSettlement,
+    badgeText: payoutBadgeText,
+    mode: payoutMode
+  } = payoutState;
   const isRank1 = !result.securityBreached && result.rank === 1;
-  const isProductWinner = isRank1 && result.rewardType === 'product';
-  const isConfirmedWinner = isSettled && !result.securityBreached && actualCreditedPrize > 0 && !isProductWinner;
-  const isConfirmedNonWinner = isSettled && !result.securityBreached && actualCreditedPrize === 0 && !isProductWinner;
-  const isPendingSettlement = !isSettled && !result.securityBreached;
   const isWinner = isProductWinner || isConfirmedWinner;
 
 
@@ -380,7 +583,7 @@ export const QuizResult: React.FC<QuizResultProps> = ({
               className="text-[10px] font-semibold px-2.5 py-0.5 rounded-full text-white shrink-0"
               style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
             >
-              Completed
+              {payoutBadgeText}
             </span>
           )}
         </div>
@@ -442,7 +645,7 @@ export const QuizResult: React.FC<QuizResultProps> = ({
               </div>
             </div>
           </div>
-        ) : isConfirmedWinner ? (
+        ) : payoutMode === 'confirmed_winner' ? (
           <div 
             className="rounded-xl p-4 text-center font-bold text-sm sm:text-base shadow-xs"
             style={{ backgroundColor: '#FFFFFF', border: '1px solid #E2E8F0', color: '#059669' }}
@@ -450,14 +653,14 @@ export const QuizResult: React.FC<QuizResultProps> = ({
             Congratulations, You Won <span style={{ color: '#059669' }}>₹{actualCreditedPrize}</span>
           </div>
 
-        ) : (!isSettled && !result.securityBreached && provisionalPrize > 0) ? (
+        ) : payoutMode === 'provisional_winner' ? (
           <div 
             className="rounded-xl p-4 text-center shadow-xs"
             style={{ backgroundColor: '#FFFFFF', border: '1px solid #E2E8F0' }}
           >
             <p className="text-xs sm:text-sm leading-relaxed">
               <span className="font-bold" style={{ color: '#059669' }}>
-                Congratulations! Your Current Provisional Prize Is <span style={{ color: '#059669' }}>₹{provisionalPrize}</span>. 
+                Congratulations! Your Current Provisional Prize Is <span style={{ color: '#059669' }}>₹{provisionalPrize}</span>.{' '}
               </span>
               <span className="font-medium" style={{ color: '#334155' }}>
                 {payoutMessage}
@@ -465,23 +668,23 @@ export const QuizResult: React.FC<QuizResultProps> = ({
             </p>
           </div>
 
-        ) : (!isSettled && !result.securityBreached) ? (
+        ) : payoutMode === 'non_winner' ? (
           <div 
             className="rounded-xl p-4 text-center space-y-1 shadow-xs"
             style={{ backgroundColor: '#FFFFFF', border: '1px solid #E2E8F0' }}
           >
             <p className="text-xs sm:text-sm font-semibold text-slate-700 leading-normal">
-              Contest in progress · Final result & settlement pending
+              {NON_WINNER_PAYOUT_MESSAGE}
             </p>
           </div>
 
-        ) : (isConfirmedNonWinner || isSettled) ? (
+        ) : payoutMode === 'pending_evaluation' ? (
           <div 
             className="rounded-xl p-4 text-center space-y-1 shadow-xs"
             style={{ backgroundColor: '#FFFFFF', border: '1px solid #E2E8F0' }}
           >
             <p className="text-xs sm:text-sm font-semibold text-slate-700 leading-normal">
-              Contest Settled · Better Luck Next Time!
+              Contest in progress · Final result &amp; settlement pending
             </p>
           </div>
         ) : null}
@@ -533,6 +736,7 @@ export const QuizResult: React.FC<QuizResultProps> = ({
         {showDetailedReview && (
           <div className="space-y-3 pt-1">
             {((result.questions && result.questions.length > 0 ? result.questions : questions) || []).filter(q => q && q.id != null).map((q, idx) => {
+              const localized = getLocalizedQuestionContent(q, activeLanguage);
               const correctIdx = getQuestionCorrectIndex(q);
               const userAnsIndex = result.answers[q.id];
               const isCorrect = userAnsIndex === correctIdx;
@@ -564,12 +768,12 @@ export const QuizResult: React.FC<QuizResultProps> = ({
                   {/* Question number and text in the same content flow */}
                   <p className="text-sm font-semibold text-slate-900 leading-relaxed">
                     <span className="font-bold text-slate-700">Q{idx + 1}. </span>
-                    {q.question}
+                    {localized.question}
                   </p>
 
                   {/* Options */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                    {q.options.map((opt, optIdx) => {
+                    {localized.options.map((opt, optIdx) => {
                       const isSelected = userAnsIndex === optIdx;
                       const isActualCorrect = optIdx === correctIdx;
 
@@ -602,7 +806,7 @@ export const QuizResult: React.FC<QuizResultProps> = ({
                   {/* Explanation */}
                   <p className="text-xs text-slate-700 leading-relaxed pt-1">
                     <strong className="text-slate-900 font-bold">Explanation: </strong>
-                    {q.explanation}
+                    {localized.explanation}
                   </p>
                 </div>
               );

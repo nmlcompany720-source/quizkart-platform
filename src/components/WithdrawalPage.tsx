@@ -4,7 +4,6 @@ import {
   Landmark, 
   Clock, 
   AlertCircle, 
-  AlertTriangle,
   CheckCircle2, 
   Loader2,
   Eye,
@@ -12,13 +11,13 @@ import {
 } from 'lucide-react';
 import { WithdrawalRequest, UserProfile, QuizAttemptResult } from '../types';
 import { soundFx } from '../utils/audio';
-import { getCurrentFormattedTimestamp, getNextWithdrawalId, formatWithdrawalId, getDeletedWithdrawalIds } from '../utils/depositUtils';
+import { getCurrentFormattedTimestamp, formatWithdrawalId, getDeletedWithdrawalIds } from '../utils/depositUtils';
 import { contestBackend } from '../backend/contestEngine';
 
 interface WithdrawalPageProps {
   userProfile: UserProfile;
   onUpdateProfile: (profile: UserProfile) => void;
-  onSubmitWithdrawal: (withdrawal: WithdrawalRequest) => void;
+  onSubmitWithdrawal: (withdrawal: WithdrawalRequest) => Promise<{ success: boolean; error?: string; withdrawal?: WithdrawalRequest } | void | undefined> | void;
   existingWithdrawals?: WithdrawalRequest[];
   quizAttempts?: QuizAttemptResult[];
   onBackToProfile: () => void;
@@ -49,16 +48,15 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
       existingWithdrawals,
       userProfile.totalWonAmount,
       userProfile.walletBalance,
-      quizAttempts
+      quizAttempts,
+      { entryFeesSpentOnWinnings: userProfile.winningsSpentOnEntries }
     );
-    if (info.withdrawableBalance >= 10 && info.withdrawableBalance < 100) {
-      return info.withdrawableBalance;
+    if (info.withdrawableBalance >= 100) {
+      return 100;
     }
-    if (info.withdrawableBalance > 0 && info.withdrawableBalance < 10) {
-      return 10;
-    }
-    return 100;
+    return 0;
   });
+  const hasEditedAmountRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const submittingRef = useRef(false);
@@ -67,7 +65,7 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
   const [showConfirmAccountNumber, setShowConfirmAccountNumber] = useState(false);
   const [submittedRequest, setSubmittedRequest] = useState<WithdrawalRequest | null>(null);
 
-  const walletBalance = userProfile.walletBalance || 0;
+  const walletBalance = Math.max(0, Number(userProfile.walletBalance) || 0);
   
   // Dynamic refresh trigger for real-time unlock synchronization
   const [refreshTrigger, setRefreshTrigger] = useState(0);
@@ -80,16 +78,24 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
       existingWithdrawals,
       userProfile.totalWonAmount,
       walletBalance,
-      quizAttempts
+      quizAttempts,
+      { entryFeesSpentOnWinnings: userProfile.winningsSpentOnEntries }
     );
-  }, [userProfile.uid, userProfile.id, userProfile.email, userProfile.totalWonAmount, walletBalance, existingWithdrawals, quizAttempts, refreshTrigger]);
+  }, [userProfile.uid, userProfile.id, userProfile.email, userProfile.totalWonAmount, userProfile.winningsSpentOnEntries, walletBalance, existingWithdrawals, quizAttempts, refreshTrigger]);
 
   const withdrawableBalance = withdrawableInfo.withdrawableBalance;
+  const depositedNonWithdrawable = withdrawableInfo.depositedNonWithdrawableBalance;
   const remainingWithdrawable = Math.max(0, withdrawableBalance - (Number(amount) || 0));
+  const remainingTotalWallet = Math.max(0, walletBalance - (Number(amount) || 0));
 
   React.useEffect(() => {
-    if (withdrawableBalance >= 10 && withdrawableBalance < 100 && amount === 100) {
-      setAmount(withdrawableBalance);
+    if (hasEditedAmountRef.current) return;
+    if (withdrawableBalance >= 100) {
+      if (amount === 0 || (amount > 0 && amount < 100)) {
+        setAmount(100);
+      }
+    } else if (amount !== 0) {
+      setAmount(0);
     }
   }, [withdrawableBalance]);
 
@@ -229,14 +235,26 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
       return;
     }
 
+    if (amount > 0 && amount < 100) {
+      setErrorMsg('Minimum withdrawal amount is ₹100.');
+      soundFx.playWrong();
+      return;
+    }
+
+    if (withdrawableBalance < 100) {
+      setErrorMsg('Minimum ₹100 eligible winnings are required to withdraw.');
+      soundFx.playWrong();
+      return;
+    }
+
     if (amount <= 0 || isNaN(amount)) {
       setErrorMsg('Please enter a valid withdrawal amount.');
       soundFx.playWrong();
       return;
     }
 
-    if (amount < 10) {
-      setErrorMsg('Minimum withdrawal amount is ₹10.');
+    if (amount < 100) {
+      setErrorMsg('Minimum withdrawal amount is ₹100.');
       soundFx.playWrong();
       return;
     }
@@ -266,7 +284,8 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
       existingWithdrawals,
       userProfile.totalWonAmount,
       walletBalance,
-      quizAttempts
+      quizAttempts,
+      { entryFeesSpentOnWinnings: userProfile.winningsSpentOnEntries }
     );
 
     if (!validation.success) {
@@ -319,22 +338,21 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
     setIsSubmitting(true);
     soundFx.playClick();
 
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         // Delegate the single atomic wallet deduction, withdrawal log persistence, and Firestore transaction to App.tsx handleAddWithdrawal
         const now = new Date();
         const nowIso = now.toISOString();
         const reqAmt = Number(amount);
 
-        // Log payout request marked as 'Pending' with fixed real-time Date & Time stamp
+        // Log payout request marked as 'Pending' with fixed real-time Date & Time stamp;
+        // sequential QK-WTH-XXXX ID is allocated exclusively on the trusted backend
         const formattedTimestamp = getCurrentFormattedTimestamp();
-        const newWithdrawalId = getNextWithdrawalId(existingWithdrawals);
-
-        const effectiveOwnerUid = userProfile.uid || userProfile.id || (userProfile.email ? `usr-${userProfile.email.replace(/[^a-zA-Z0-9]/g, '_')}` : `usr-${newWithdrawalId}`);
+        const effectiveOwnerUid = userProfile.uid || userProfile.id || (userProfile.email ? `usr-${userProfile.email.replace(/[^a-zA-Z0-9]/g, '_')}` : `usr-${Date.now()}`);
 
         const newWithdrawal: WithdrawalRequest = {
-          id: newWithdrawalId,
-          requestId: newWithdrawalId,
+          id: '',
+          requestId: '',
           ownerUid: effectiveOwnerUid,
           userId: effectiveOwnerUid,
           userName: fullName.trim(),
@@ -355,15 +373,25 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
           walletRefunded: false
         };
 
-        onSubmitWithdrawal(newWithdrawal);
+        const submitRes = await onSubmitWithdrawal(newWithdrawal);
+        if (submitRes && submitRes.success === false) {
+          setErrorMsg(submitRes.error || 'Unable to submit withdrawal request.');
+          soundFx.playWrong();
+          return;
+        }
 
-        // Store persistent screen lock
+        const confirmedReq = submitRes?.withdrawal || newWithdrawal;
+
+        // Store persistent screen lock only after transaction confirmation
         try {
-          localStorage.setItem('quizkart_active_pending_withdrawal_id', newWithdrawalId);
+          localStorage.setItem('quizkart_active_pending_withdrawal_id', confirmedReq.id);
         } catch {}
 
-        setSubmittedRequest(newWithdrawal);
+        setSubmittedRequest(confirmedReq);
         soundFx.playSuccess();
+      } catch (err: any) {
+        setErrorMsg(err?.message || 'Unable to submit withdrawal request.');
+        soundFx.playWrong();
       } finally {
         submittingRef.current = false;
         setIsSubmitting(false);
@@ -507,6 +535,16 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
             style={{ backgroundColor: '#FFFFFF' }}
           >
             <div className="flex items-center justify-between">
+              <span className="font-semibold text-slate-600">Total Wallet Balance</span>
+              <span className="font-bold text-sm text-slate-900">₹{walletBalance}</span>
+            </div>
+
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-slate-600">Deposited Funds (Non-Withdrawable)</span>
+              <span className="font-bold text-sm text-slate-500">₹{depositedNonWithdrawable}</span>
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-slate-200/80">
               <span className="font-semibold text-slate-600">Available Withdrawal Balance</span>
               <span className="font-black text-base text-emerald-600" style={{ color: '#16A34A' }}>₹{withdrawableBalance}</span>
             </div>
@@ -523,6 +561,13 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
               <span className="font-black text-sm text-emerald-600" style={{ color: '#16A34A' }}>₹{remainingWithdrawable}</span>
             </div>
 
+            {amount > 0 && amount <= withdrawableBalance && (
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-slate-500">Remaining Total Wallet Balance</span>
+                <span className="text-[11px] font-bold text-slate-700">₹{remainingTotalWallet}</span>
+              </div>
+            )}
+
             {/* Transaction Limits strictly ABOVE Notice */}
             <div className="pt-2 flex items-center justify-between border-t border-slate-200/80">
               <span className="text-[11px] text-slate-500 font-medium">Transaction Limits</span>
@@ -530,7 +575,7 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
                 className="px-2.5 py-0.5 rounded-full text-[11px] font-bold text-white shadow-2xs"
                 style={{ background: PRIMARY_GRADIENT }}
               >
-                Min ₹10 - Max ₹5000
+                Min ₹100 - Max ₹5000
               </span>
             </div>
 
@@ -545,27 +590,6 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
               </div>
             </div>
           </div>
-
-          {/* Low Withdrawable Balance Warning Banner (₹10 – ₹50) */}
-          {withdrawableBalance >= 10 && withdrawableBalance <= 50 && (
-            <div
-              id="low-withdrawal-balance-warning"
-              role="alert"
-              className="p-4 rounded-2xl bg-amber-50 border-2 border-amber-400 shadow-sm flex items-start gap-3"
-            >
-              <div className="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
-                <AlertTriangle className="w-4 h-4 text-white" />
-              </div>
-              <div className="space-y-0.5 text-xs leading-relaxed">
-                <p className="font-extrabold text-amber-950">
-                  Low Withdrawable Balance (₹{withdrawableBalance})
-                </p>
-                <p className="font-medium text-amber-900">
-                  Your available withdrawal balance is currently between ₹10 and ₹50. Participate in more contests to win and build up bigger prizes before withdrawing!
-                </p>
-              </div>
-            </div>
-          )}
 
           {/* Error Message */}
           {errorMsg && (
@@ -584,22 +608,35 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
 
               <div className="grid grid-cols-4 gap-2">
                 {[100, 250, 500, 1000].map((quickAmt) => {
-                  const isSelected = amount === quickAmt;
+                  const isIneligible = quickAmt > withdrawableBalance;
+                  const isSelected = !isIneligible && amount === quickAmt;
                   return (
                     <button
                       key={quickAmt}
                       type="button"
+                      aria-disabled={isIneligible}
                       onClick={() => {
+                        if (isIneligible) {
+                          soundFx.playWrong();
+                          setErrorMsg(
+                            `₹${quickAmt} exceeds your eligible settled winnings of ₹${withdrawableBalance}. Deposited funds cannot be withdrawn.`
+                          );
+                          return;
+                        }
                         soundFx.playClick();
+                        hasEditedAmountRef.current = true;
                         setAmount(quickAmt);
                         setErrorMsg('');
                       }}
-                      className={`py-2 text-xs font-bold rounded-xl transition-all cursor-pointer ${
+                      className={`py-2 text-xs font-bold rounded-xl transition-all ${
                         isSelected
-                          ? 'text-white shadow-sm'
-                          : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          ? 'text-white shadow-sm cursor-pointer'
+                          : isIneligible
+                            ? 'border border-slate-200 bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
+                            : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer'
                       }`}
                       style={isSelected ? { background: PRIMARY_GRADIENT } : undefined}
+                      title={isIneligible ? `Requires ₹${quickAmt} in eligible winnings` : `Select ₹${quickAmt}`}
                     >
                       ₹{quickAmt}
                     </button>
@@ -611,15 +648,32 @@ export const WithdrawalPage: React.FC<WithdrawalPageProps> = ({
                 <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-400">₹</span>
                 <input
                   type="number"
-                  min={10}
+                  min={100}
                   max={5000}
                   required
-                  value={amount}
-                  onChange={(e) => setAmount(Number(e.target.value))}
+                  value={amount || ''}
+                  onChange={(e) => {
+                    hasEditedAmountRef.current = true;
+                    const nextVal = Number(e.target.value);
+                    setAmount(Number.isFinite(nextVal) ? nextVal : 0);
+                    if (nextVal > withdrawableBalance) {
+                      setErrorMsg(
+                        `Withdrawal is permitted only from settled contest winnings. You have ₹${withdrawableBalance} in eligible winnings available. Deposited funds cannot be withdrawn directly.`
+                      );
+                    } else {
+                      setErrorMsg('');
+                    }
+                  }}
+                  placeholder={withdrawableBalance >= 100 ? `Enter ₹100 – ₹${Math.min(5000, withdrawableBalance)}` : 'Minimum ₹100 eligible winnings required'}
                   style={{ backgroundColor: '#FFFFFF' }}
                   className="w-full pl-8 pr-4 py-2.5 bg-white border border-slate-300 rounded-xl text-slate-900 font-bold text-xs outline-none focus:border-slate-400 shadow-2xs"
                 />
               </div>
+              {amount > withdrawableBalance && (
+                <p className="text-[11px] font-semibold text-rose-600">
+                  Requested ₹{amount} exceeds your eligible winnings of ₹{withdrawableBalance}.
+                </p>
+              )}
             </div>
 
             {/* Full Name */}

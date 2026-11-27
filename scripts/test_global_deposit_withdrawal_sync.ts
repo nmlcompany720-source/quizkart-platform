@@ -188,8 +188,8 @@ async function runTests() {
   assert.ok(!/saveDepositToFirestore\(newDepositItem\)/.test(depositPageSrc), 'DepositPage no longer fires duplicate un-awaited Firestore deposit write');
 
   assert.match(appSrc, /submitDepositTransaction\(fullDeposit, currentSnap\)/, 'App.tsx submits deposits via collision-free transaction');
-  assert.match(appSrc, /fetchDepositsWithStatusFromFirestore\(/, 'App.tsx uses status-checked deposit fetch');
-  assert.match(appSrc, /fetchWithdrawalsWithStatusFromFirestore\(/, 'App.tsx uses status-checked withdrawal fetch');
+  assert.match(appSrc, /subscribeToDepositsFromFirestore\(/, 'App.tsx uses live deduplicated deposit subscription');
+  assert.match(appSrc, /subscribeToWithdrawalsFromFirestore\(/, 'App.tsx uses live deduplicated withdrawal subscription');
   assert.match(appSrc, /currentUser\?\.emailVerified,\s*userProfile\?\.uid,\s*userProfile\?\.email,\s*isAdminPageActive/, 'App.tsx re-hydrates deposit/withdrawal listeners on auth & admin role changes');
 
   assert.match(adminPageSrc, /fetchDepositsWithStatusFromFirestore\(\)/, 'AdminPage uses authoritative status-checked deposit fetch');

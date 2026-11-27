@@ -284,8 +284,8 @@ export const LegalPolicyPage: React.FC<LegalPolicyPageProps> = ({
               </div>
               <p className="text-xs sm:text-sm text-slate-700 leading-relaxed pl-8">
                 {language === 'en'
-                  ? 'Users may delete their account at any time from their Profile page. Once deleted, the associated email address is blocked from logging in or re-registering for 30 days. These Terms & Conditions are governed by and construed in accordance with the laws of India, and any disputes shall be subject to the exclusive jurisdiction of the courts in Jaipur, Rajasthan, India.'
-                  : 'उपयोगकर्ता किसी भी समय अपने प्रोफ़ाइल पेज से अपना खाता हटा सकते हैं। खाता हटाने के बाद संबंधित ईमेल पते को सुरक्षा कारणों से 30 दिनों के लिए लॉगिन या पुनः पंजीकरण से ब्लॉक कर दिया जाता है। ये नियम और शर्तें भारतीय कानूनों द्वारा शासित हैं और किसी भी विवाद का न्यायक्षेत्र जयपुर, राजस्थान, भारत के न्यायालय होंगे।'}
+                  ? 'Users may delete their account at any time from their Profile page. Once deleted, the associated email address is blocked from logging in or re-registering for 30 days. These Terms & Conditions are governed by and construed in accordance with the laws of India, and any disputes shall be subject to the exclusive jurisdiction of competent courts.'
+                  : 'उपयोगकर्ता किसी भी समय अपने प्रोफ़ाइल पेज से अपना खाता हटा सकते हैं। खाता हटाने के बाद संबंधित ईमेल पते को सुरक्षा कारणों से 30 दिनों के लिए लॉगिन या पुनः पंजीकरण से ब्लॉक कर दिया जाता है। ये नियम और शर्तें भारतीय कानूनों द्वारा शासित हैं और किसी भी विवाद का न्यायक्षेत्र सक्षम न्यायालय होंगे।'}
               </p>
             </section>
           </div>
@@ -483,8 +483,8 @@ export const LegalPolicyPage: React.FC<LegalPolicyPageProps> = ({
               </div>
               <p className="text-xs sm:text-sm text-slate-700 leading-relaxed pl-8">
                 {language === 'en'
-                  ? 'This Privacy Policy complies with the Information Technology Act, 2000 and the Digital Personal Data Protection Act (DPDP Act), India. For any issues or queries, please visit Customer Support and create a ticket to reach out to us (Jaipur, Rajasthan, India).'
-                  : 'यह गोपनीयता नीति सूचना प्रौद्योगिकी अधिनियम, 2000 और डिजिटल व्यक्तिगत डेटा संरक्षण अधिनियम (DPDP Act), भारत के अनुरूप है। किसी भी समस्या या प्रश्न के लिए, कृपया Customer Support पर जाएँ और हमसे संपर्क करने के लिए एक टिकट बनाएं (जयपुर, राजस्थान, भारत)।'}
+                  ? 'This Privacy Policy complies with the Information Technology Act, 2000 and the Digital Personal Data Protection Act (DPDP Act), India. For any issues or queries, please visit Customer Support and create a ticket to reach out to us.'
+                  : 'यह गोपनीयता नीति सूचना प्रौद्योगिकी अधिनियम, 2000 और डिजिटल व्यक्तिगत डेटा संरक्षण अधिनियम (DPDP Act), भारत के अनुरूप है। किसी भी समस्या या प्रश्न के लिए, कृपया Customer Support पर जाएँ और हमसे संपर्क करने के लिए एक टिकट बनाएं।'}
               </p>
             </section>
           </div>

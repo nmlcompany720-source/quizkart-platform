@@ -10,8 +10,14 @@ import {
 } from 'lucide-react';
 import { UserProfile, SupportTicket, ChatMessage } from '../types';
 import { soundFx } from '../utils/audio';
-import { formatDateTime, formatTicketId, isTicketDeleted, addDeletedTicketId } from '../utils/depositUtils';
-import { deleteSupportTicketFromFirestore, fetchSupportTicketsFromFirestore } from '../firebase';
+import { formatDateTime, formatTicketId, isTicketDeleted, addDeletedTicketId, mergeSupportTicketsList } from '../utils/depositUtils';
+import {
+  auth,
+  deleteSupportTicketFromFirestore,
+  fetchSupportTicketsFromFirestore,
+  saveSupportTicketToFirestore,
+  subscribeToSupportTicketsFromFirestore
+} from '../firebase';
 
 interface SupportTicketsPageProps {
   userProfile?: UserProfile;
@@ -69,7 +75,13 @@ export const SupportTicketsPage: React.FC<SupportTicketsPageProps> = ({
     };
   }, []);
 
-  // Support Tickets from localStorage
+  const candidateUids = Array.from(new Set(
+    [auth.currentUser?.uid, userProfile?.uid, userProfile?.id, userProfile?.customUserId]
+      .filter(Boolean)
+      .map((v) => String(v).trim())
+  ));
+
+  // Support Tickets from localStorage + real-time Firestore cross-device sync
   const [ticketsList, setTicketsList] = useState<SupportTicket[]>(() => {
     try {
       const raw = localStorage.getItem('quizkart_support_tickets');
@@ -94,36 +106,45 @@ export const SupportTicketsPage: React.FC<SupportTicketsPageProps> = ({
   useEffect(() => {
     window.addEventListener('storage', syncTickets);
     window.addEventListener('quizkart_support_tickets_updated', syncTickets);
-    fetchSupportTicketsFromFirestore().then((remoteTickets) => {
-      if (remoteTickets && remoteTickets.length > 0) {
-        const valid = remoteTickets.filter(t => t && t.id && !isTicketDeleted(t.id));
-        setTicketsList(prev => {
+
+    const mergeRemoteTickets = (remoteTickets: SupportTicket[]) => {
+      if (!remoteTickets || remoteTickets.length === 0) return;
+      setTicketsList(prev => {
+        let localList = prev;
+        try {
           const raw = localStorage.getItem('quizkart_support_tickets');
-          const localList: SupportTicket[] = raw ? JSON.parse(raw) : prev;
-          const mergedMap = new Map<string, SupportTicket>();
-          localList.forEach(t => { if (t && t.id && !isTicketDeleted(t.id)) mergedMap.set(t.id, t); });
-          valid.forEach(t => {
-            if (t && t.id && !isTicketDeleted(t.id) && !mergedMap.has(t.id)) {
-              mergedMap.set(t.id, t);
-            }
-          });
-          const merged = Array.from(mergedMap.values());
+          if (raw) localList = JSON.parse(raw);
+        } catch {}
+        const merged = mergeSupportTicketsList(localList, remoteTickets, isTicketDeleted);
+        try {
           localStorage.setItem('quizkart_support_tickets', JSON.stringify(merged));
-          return merged;
-        });
-      }
-    }).catch(() => {});
+        } catch {}
+        return merged;
+      });
+    };
+
+    const unsub = (currentEmail || candidateUids.length > 0)
+      ? subscribeToSupportTicketsFromFirestore(mergeRemoteTickets, {
+          ownerUid: candidateUids,
+          userEmail: currentEmail
+        })
+      : () => {};
+
     return () => {
       window.removeEventListener('storage', syncTickets);
       window.removeEventListener('quizkart_support_tickets_updated', syncTickets);
+      unsub();
     };
-  }, []);
+  }, [currentEmail, candidateUids.join(',')]);
 
   // Filter tickets for current user (excluding permanently deleted)
   const userTickets = ticketsList.filter(t => {
     if (!t || !t.id || isTicketDeleted(t.id)) return false;
-    if (!currentEmail) return true;
-    return (t.userEmail || '').trim().toLowerCase() === currentEmail;
+    const tEmail = (t.userEmail || '').trim().toLowerCase();
+    if (currentEmail && tEmail && tEmail !== currentEmail) return false;
+    if (currentEmail && tEmail === currentEmail) return true;
+    if (candidateUids.some((uid) => t.ownerUid === uid || t.userId === uid)) return true;
+    return !currentEmail && candidateUids.length === 0;
   });
 
   // Mark all unread admin replies as read when entering this page
@@ -133,17 +154,23 @@ export const SupportTicketsPage: React.FC<SupportTicketsPageProps> = ({
       if (raw) {
         const allTickets: SupportTicket[] = JSON.parse(raw);
         let modified = false;
+        const newlyRead: SupportTicket[] = [];
         const updated = allTickets.map(t => {
           const matchesUser = !currentEmail || (t.userEmail || '').trim().toLowerCase() === currentEmail;
           if (matchesUser && t.adminReply && !t.userReadAdminReply) {
             modified = true;
-            return { ...t, userReadAdminReply: true };
+            const nextT = { ...t, userReadAdminReply: true };
+            newlyRead.push(nextT);
+            return nextT;
           }
           return t;
         });
         if (modified) {
           localStorage.setItem('quizkart_support_tickets', JSON.stringify(updated));
           setTicketsList(updated);
+          newlyRead.forEach((nt) => {
+            saveSupportTicketToFirestore(nt).catch(() => {});
+          });
           window.dispatchEvent(new Event('quizkart_support_tickets_updated'));
         }
       }
@@ -220,8 +247,8 @@ export const SupportTicketsPage: React.FC<SupportTicketsPageProps> = ({
     return isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
   };
 
-  // User inline reply handler
-  const handleSendUserReply = (ticketId: string) => {
+  // User inline reply handler (persists locally and to Firestore for Admin & multi-device sync)
+  const handleSendUserReply = async (ticketId: string) => {
     const text = (replyDrafts[ticketId] || '').trim();
     if (!text) return;
 
@@ -229,6 +256,8 @@ export const SupportTicketsPage: React.FC<SupportTicketsPageProps> = ({
       setIsSendingReply(ticketId);
       const raw = localStorage.getItem('quizkart_support_tickets');
       const all: SupportTicket[] = raw ? JSON.parse(raw) : ticketsList;
+      let savedTicket: SupportTicket | null = null;
+      const nowIso = new Date().toISOString();
 
       const updated = all.map(t => {
         if (t.id === ticketId) {
@@ -240,17 +269,24 @@ export const SupportTicketsPage: React.FC<SupportTicketsPageProps> = ({
             message: text,
             timestamp: Date.now()
           };
-          return {
+          savedTicket = {
             ...t,
+            ownerUid: t.ownerUid || candidateUids[0] || undefined,
+            userId: t.userId || candidateUids[0] || undefined,
             status: t.status === 'Resolved' ? 'In Progress' : t.status,
+            updatedAt: nowIso,
             messages: [...currentMsgs, newMsg]
           };
+          return savedTicket;
         }
         return t;
       });
 
       localStorage.setItem('quizkart_support_tickets', JSON.stringify(updated));
       setTicketsList(updated);
+      if (savedTicket) {
+        await saveSupportTicketToFirestore(savedTicket).catch(() => {});
+      }
       window.dispatchEvent(new Event('quizkart_support_tickets_updated'));
 
       soundFx.playSuccess();
@@ -415,13 +451,13 @@ export const SupportTicketsPage: React.FC<SupportTicketsPageProps> = ({
                       - SINGLE clean preview box instead of nested double boxes
                       - "View Full" text label removed
                       - Expand icon color converted to match website brand theme color (#4A7DF3) */}
-                  {t.screenshotUrl && (
+                  {(t.screenshotUrl || t.imageUrls?.[0]) && (
                     <div 
                       className="relative rounded-xl border border-slate-200 p-2.5 bg-white overflow-hidden flex items-center justify-center group"
                       style={{ backgroundColor: '#FFFFFF' }}
                     >
                       <img 
-                        src={t.screenshotUrl} 
+                        src={t.screenshotUrl || t.imageUrls?.[0]} 
                         alt="Ticket attachment" 
                         className="w-full max-h-56 object-contain rounded-lg bg-white"
                         style={{ backgroundColor: '#FFFFFF' }}
@@ -430,7 +466,7 @@ export const SupportTicketsPage: React.FC<SupportTicketsPageProps> = ({
                         type="button"
                         onClick={() => {
                           soundFx.playClick();
-                          setSelectedScreenshotModal(t.screenshotUrl || null);
+                          setSelectedScreenshotModal(t.screenshotUrl || t.imageUrls?.[0] || null);
                         }}
                         className="absolute bottom-3 right-3 p-2 rounded-xl bg-white border border-slate-200 shadow-md hover:scale-105 active:scale-95 transition-all cursor-pointer flex items-center justify-center"
                         style={{ backgroundColor: '#FFFFFF' }}

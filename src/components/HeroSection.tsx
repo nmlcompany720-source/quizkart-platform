@@ -876,9 +876,10 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                       </span>
                     ) : (
                       <span 
-                        className="inline-flex items-center text-emerald-600 font-mono font-bold text-xs tracking-wider select-none"
+                        className="inline-flex items-center justify-center px-2.5 py-1 rounded-[4px] bg-emerald-600 text-white font-sans font-black text-[11px] tracking-wider uppercase leading-none shadow-xs select-none"
+                        aria-label="LIVE"
                       >
-                        [ LIVE ]
+                        LIVE
                       </span>
                     )}
                   </div>

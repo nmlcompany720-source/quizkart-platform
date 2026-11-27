@@ -1,4 +1,7 @@
 import { Router, type Request, type Response } from 'express';
+import { initializeApp as initializeAdminApp, getApps as getAdminApps } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import firebaseConfig from '../firebase-applet-config.json' with { type: 'json' };
 import { 
   joinContestAtomic, 
   getContestRealJoins, 
@@ -16,9 +19,77 @@ import {
   calculateWaterfallPrizes,
   calculateWinnerSlots
 } from './prizeEngine.ts';
+import { allocateGlobalSequentialWithdrawalId } from './withdrawalSequenceService.ts';
+import { allocateGlobalSequentialSecurityIncidentIdServer } from './securityIncidentSequenceService.ts';
+import { allocateGlobalSequentialUserIdServer } from './userSequenceService.ts';
+import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import crypto from 'crypto';
 
 export const apiRouter = Router();
+
+const AUTHORIZED_ADMIN_EMAIL = 'nmlcompany720@gmail.com';
+const ADMIN_SESSION_COOKIE_NAME = 'qk_admin_session';
+const ADMIN_SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 30 days persistent HttpOnly session
+const ADMIN_SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+function getFirebaseAdminAuthInstance() {
+  const existing = getAdminApps().find((a) => a.name === 'qk-token-verifier');
+  const adminApp = existing || initializeAdminApp({ projectId: firebaseConfig.projectId }, 'qk-token-verifier');
+  return getAdminAuth(adminApp);
+}
+
+function signAdminSessionCookiePayload(payload: { uid: string; email: string; exp: number }): string {
+  const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', ADMIN_SESSION_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyAdminSessionCookieValue(rawCookie?: string): { uid: string; email: string; exp: number } | null {
+  if (!rawCookie || !rawCookie.includes('.')) return null;
+  const parts = rawCookie.split('.');
+  if (parts.length !== 2) return null;
+  const [data, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', ADMIN_SESSION_SECRET).update(data).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    if (
+      !parsed ||
+      typeof parsed.email !== 'string' ||
+      parsed.email.trim().toLowerCase() !== AUTHORIZED_ADMIN_EMAIL ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Date.now()
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookiesHeader(cookieHeader?: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (!cookieHeader) return map;
+  cookieHeader.split(';').forEach((pair) => {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) return;
+    const key = pair.slice(0, idx).trim();
+    const val = pair.slice(idx + 1).trim();
+    if (key) {
+      try {
+        map[key] = decodeURIComponent(val);
+      } catch {
+        map[key] = val;
+      }
+    }
+  });
+  return map;
+}
 
 // Health check endpoint
 apiRouter.get('/health', (_req: Request, res: Response) => {
@@ -27,6 +98,74 @@ apiRouter.get('/health', (_req: Request, res: Response) => {
     service: 'QuizKart Entry, Payment & Ranking Engine',
     timestamp: new Date().toISOString()
   });
+});
+
+/**
+ * POST /api/admin/verify-session
+ * Verifies the Google Firebase ID token server-side via firebase-admin/auth
+ * and issues a signed HttpOnly cookie so Admin auth never relies on localStorage tokens.
+ */
+apiRouter.post('/admin/verify-session', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const idToken = bearerToken || (typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '');
+
+    if (!idToken) {
+      res.status(401).json({ authorized: false, error: 'Missing Firebase ID token.' });
+      return;
+    }
+
+    const decoded = await getFirebaseAdminAuthInstance().verifyIdToken(idToken);
+    const cleanEmail = (decoded.email || '').trim().toLowerCase();
+    if (cleanEmail !== AUTHORIZED_ADMIN_EMAIL || decoded.email_verified !== true) {
+      res.status(403).json({ authorized: false, error: 'Unauthorized Google account.' });
+      return;
+    }
+
+    const exp = Date.now() + ADMIN_SESSION_MAX_AGE_SECONDS * 1000;
+    const cookieVal = signAdminSessionCookiePayload({ uid: decoded.uid, email: cleanEmail, exp });
+    const isProd = process.env.NODE_ENV === 'production';
+    const cookieParts = [
+      `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(cookieVal)}`,
+      `Max-Age=${ADMIN_SESSION_MAX_AGE_SECONDS}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax'
+    ];
+    if (isProd) cookieParts.push('Secure');
+
+    res.setHeader('Set-Cookie', cookieParts.join('; '));
+    res.status(200).json({ authorized: true, email: cleanEmail, uid: decoded.uid, exp });
+  } catch (err: any) {
+    res.status(401).json({
+      authorized: false,
+      error: err?.message || 'Admin session token verification failed.'
+    });
+  }
+});
+
+/**
+ * GET /api/admin/session
+ * Checks whether a valid signed HttpOnly Admin session cookie is active.
+ */
+apiRouter.get('/admin/session', (req: Request, res: Response): void => {
+  const cookies = parseCookiesHeader(req.headers.cookie);
+  const session = verifyAdminSessionCookieValue(cookies[ADMIN_SESSION_COOKIE_NAME]);
+  if (!session) {
+    res.status(200).json({ authorized: false });
+    return;
+  }
+  res.status(200).json({ authorized: true, email: session.email, uid: session.uid, exp: session.exp });
+});
+
+/**
+ * POST /api/admin/logout
+ * Explicitly clears the HttpOnly Admin session cookie when Admin chooses to sign out.
+ */
+apiRouter.post('/admin/logout', (_req: Request, res: Response): void => {
+  res.setHeader('Set-Cookie', `${ADMIN_SESSION_COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax`);
+  res.status(200).json({ ok: true });
 });
 
 /**
@@ -361,4 +500,455 @@ apiRouter.get('/contests/:contestId/prize-plan', async (req: Request, res: Respo
     res.status(404).json({ error: error.message });
   }
 });
+
+/**
+ * POST /api/withdrawals/allocate-id
+ * Server-authoritative atomic allocation of the next global sequential withdrawal ID (QK-WTH-1001, 1002, ...).
+ * Ignores any client-provided ID so users can never choose or tamper with withdrawal IDs.
+ */
+apiRouter.post('/withdrawals/allocate-id', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { ownerUid, userEmail, amount } = req.body || {};
+    const cleanUid = typeof ownerUid === 'string' ? ownerUid.trim() : '';
+    const cleanEmail = typeof userEmail === 'string' ? userEmail.trim().toLowerCase() : '';
+
+    if (!cleanUid && !cleanEmail) {
+      res.status(400).json({
+        success: false,
+        error: 'INVALID_ARGUMENT: ownerUid or userEmail is required to allocate withdrawal ID.'
+      });
+      return;
+    }
+
+    if (amount !== undefined) {
+      const numericAmt = Number(amount);
+      if (!Number.isFinite(numericAmt) || numericAmt < 100 || numericAmt > 5000) {
+        res.status(400).json({
+          success: false,
+          error: 'INVALID_ARGUMENT: withdrawal amount must be between ₹100 and ₹5000.'
+        });
+        return;
+      }
+    }
+
+    const allocated = await allocateGlobalSequentialWithdrawalId();
+    res.status(200).json({
+      success: true,
+      withdrawalId: allocated.withdrawalId,
+      sequenceNumber: allocated.sequenceNumber
+    });
+  } catch (error: any) {
+    console.error('[/api/withdrawals/allocate-id error]:', error?.message || error);
+    res.status(500).json({
+      success: false,
+      error: error?.message || 'Unable to allocate sequential withdrawal ID.'
+    });
+  }
+});
+
+/**
+ * POST /api/security-incidents/allocate-id
+ * Server-authoritative atomic allocation of the next global sequential security incident ID (QK-SEC-1001, 1002, ...).
+ */
+apiRouter.post('/security-incidents/allocate-id', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { ownerUid, attemptId, contestId } = req.body || {};
+    const cleanUid = typeof ownerUid === 'string' ? ownerUid.trim() : '';
+    const cleanAttempt = typeof attemptId === 'string' ? attemptId.trim() : '';
+    const cleanContest = typeof contestId === 'string' ? contestId.trim() : '';
+
+    if (!cleanUid && !cleanAttempt && !cleanContest) {
+      res.status(400).json({
+        success: false,
+        error: 'INVALID_ARGUMENT: ownerUid, attemptId, or contestId is required to allocate an incident ID.'
+      });
+      return;
+    }
+
+    const allocated = await allocateGlobalSequentialSecurityIncidentIdServer();
+    res.status(200).json({
+      success: true,
+      incidentId: allocated.incidentId,
+      sequenceNumber: allocated.sequenceNumber
+    });
+  } catch (error: any) {
+    console.error('[/api/security-incidents/allocate-id error]:', error?.message || error);
+    res.status(500).json({
+      success: false,
+      error: error?.message || 'Unable to allocate sequential security incident ID.'
+    });
+  }
+});
+
+/**
+ * POST /api/users/allocate-id
+ * Server-authoritative atomic allocation of sequential user IDs (QK-USR-1001, QK-USR-1002, ...).
+ * Preserves existing IDs for returning users and prevents duplicates on concurrent registrations.
+ */
+apiRouter.post('/users/allocate-id', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { uid, email, minKnownNumber } = req.body || {};
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+
+    if (!cleanUid && !cleanEmail) {
+      res.status(400).json({
+        success: false,
+        error: 'INVALID_ARGUMENT: uid or email is required to allocate user ID.'
+      });
+      return;
+    }
+
+    const parsedMinFloor =
+      minKnownNumber !== undefined && Number.isFinite(Number(minKnownNumber))
+        ? Number(minKnownNumber)
+        : undefined;
+
+    const allocated = await allocateGlobalSequentialUserIdServer({
+      uid: cleanUid,
+      email: cleanEmail,
+      minKnownNumber: parsedMinFloor
+    });
+
+    res.status(200).json({
+      success: true,
+      customUserId: allocated.customUserId,
+      userNumber: allocated.userNumber,
+      alreadyAssigned: allocated.alreadyAssigned
+    });
+  } catch (error: any) {
+    console.error('[/api/users/allocate-id error]:', error?.message || error);
+    res.status(500).json({
+      success: false,
+      error: error?.message || 'Unable to allocate sequential user ID.'
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ADMIN BILINGUAL QUESTION TRANSLATION ENGINE (GEMINI SERVER-SIDE PROXY)
+// ---------------------------------------------------------------------------
+
+interface AdminAuthCheckResult {
+  authorized: boolean;
+  status: number;
+  code?: string;
+  error?: string;
+  email?: string;
+  uid?: string;
+}
+
+async function verifyAdminRequestAuth(req: Request): Promise<AdminAuthCheckResult> {
+  const cookies = parseCookiesHeader(req.headers.cookie);
+  const cookieSession = verifyAdminSessionCookieValue(cookies[ADMIN_SESSION_COOKIE_NAME]);
+  if (cookieSession) {
+    return {
+      authorized: true,
+      status: 200,
+      email: cookieSession.email,
+      uid: cookieSession.uid
+    };
+  }
+
+  const authHeader = req.headers.authorization || '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!bearerToken) {
+    return {
+      authorized: false,
+      status: 401,
+      code: 'UNAUTHENTICATED',
+      error: 'Admin Google authorization required to translate questions.'
+    };
+  }
+
+  try {
+    const decoded = await getFirebaseAdminAuthInstance().verifyIdToken(bearerToken);
+    const cleanEmail = (decoded.email || '').trim().toLowerCase();
+    if (cleanEmail !== AUTHORIZED_ADMIN_EMAIL || decoded.email_verified !== true) {
+      return {
+        authorized: false,
+        status: 403,
+        code: 'FORBIDDEN',
+        error: `Unauthorized Google account (${decoded.email || decoded.uid}). Only ${AUTHORIZED_ADMIN_EMAIL} is authorized.`
+      };
+    }
+    return {
+      authorized: true,
+      status: 200,
+      email: cleanEmail,
+      uid: decoded.uid
+    };
+  } catch (err: any) {
+    return {
+      authorized: false,
+      status: 401,
+      code: 'UNAUTHENTICATED',
+      error: err?.message || 'Admin session token expired or invalid. Please re-authorize.'
+    };
+  }
+}
+
+function detectScriptLangServer(text: string): 'en' | 'hi' {
+  const devMatches = text.match(/[\u0900-\u097F]/g);
+  const latMatches = text.match(/[A-Za-z]/g);
+  const devCount = devMatches ? devMatches.length : 0;
+  const latCount = latMatches ? latMatches.length : 0;
+  return devCount > 0 && devCount >= latCount * 0.25 ? 'hi' : 'en';
+}
+
+function getServerGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+  });
+}
+
+async function translateSingleQuestionWithGemini(
+  ai: GoogleGenAI,
+  input: {
+    question: string;
+    options: [string, string, string, string];
+    explanation?: string;
+    sourceLanguage?: 'en' | 'hi';
+  }
+) {
+  const cleanQuestion = String(input.question || '').trim();
+  const cleanOptions: [string, string, string, string] = [
+    String(input.options[0] || '').trim(),
+    String(input.options[1] || '').trim(),
+    String(input.options[2] || '').trim(),
+    String(input.options[3] || '').trim()
+  ];
+  const cleanExplanation = String(input.explanation || '').trim();
+
+  if (!cleanQuestion || cleanOptions.some((o) => !o)) {
+    throw new Error('INVALID_INPUT: Question stem and all 4 options (A-D) are required.');
+  }
+
+  const detectedSource: 'en' | 'hi' =
+    input.sourceLanguage === 'hi' || input.sourceLanguage === 'en'
+      ? input.sourceLanguage
+      : detectScriptLangServer(`${cleanQuestion} ${cleanOptions.join(' ')}`);
+  const targetLanguage: 'en' | 'hi' = detectedSource === 'hi' ? 'en' : 'hi';
+  const targetLangLabel = targetLanguage === 'hi' ? 'Hindi (Devanagari script)' : 'English';
+  const sourceLangLabel = detectedSource === 'hi' ? 'Hindi (Devanagari script)' : 'English';
+
+  const prompt = [
+    `Translate this competitive exam multiple-choice question from ${sourceLangLabel} to natural, accurate ${targetLangLabel}.`,
+    'STRICT RULES:',
+    '1. Preserve exact factual meaning, mathematical expressions, numbers, dates, units, symbols, chemical/math formulas, and proper nouns.',
+    '2. Keep options in the EXACT same order [index 0, 1, 2, 3] so the answer key index does NOT change.',
+    '3. Do NOT add A), B), C), D) prefixes inside option strings unless present semantically as part of the choice itself.',
+    '4. For Hindi output use clean standard Devanagari Hindi; for English output use clear standard English.',
+    '5. If explanation is empty, return an empty string for explanation.',
+    '',
+    `Source Question: ${cleanQuestion}`,
+    `Option 0: ${cleanOptions[0]}`,
+    `Option 1: ${cleanOptions[1]}`,
+    `Option 2: ${cleanOptions[2]}`,
+    `Option 3: ${cleanOptions[3]}`,
+    `Explanation: ${cleanExplanation}`
+  ].join('\n');
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: prompt,
+    config: {
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          question: { type: Type.STRING },
+          options: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING }
+          },
+          explanation: { type: Type.STRING }
+        },
+        required: ['question', 'options', 'explanation']
+      }
+    }
+  });
+
+  const rawText = (response.text || '').trim();
+  if (!rawText) {
+    throw new Error('Translation model returned an empty response.');
+  }
+
+  const parsed = JSON.parse(rawText);
+  const translatedQuestion = String(parsed?.question || '').trim();
+  const rawTranslatedOptions = Array.isArray(parsed?.options) ? parsed.options : [];
+  if (!translatedQuestion || rawTranslatedOptions.length < 4) {
+    throw new Error('Translation output did not preserve question and 4 valid options.');
+  }
+  const translatedOptions: [string, string, string, string] = [
+    String(rawTranslatedOptions[0] || '').trim(),
+    String(rawTranslatedOptions[1] || '').trim(),
+    String(rawTranslatedOptions[2] || '').trim(),
+    String(rawTranslatedOptions[3] || '').trim()
+  ];
+  if (translatedOptions.some((o) => !o)) {
+    throw new Error('One or more translated options were empty.');
+  }
+  const translatedExplanation = String(parsed?.explanation ?? cleanExplanation ?? '').trim();
+
+  const nowIso = new Date().toISOString();
+  const isSourceEn = detectedSource === 'en';
+
+  return {
+    sourceLanguage: detectedSource,
+    targetLanguage,
+    questionEn: isSourceEn ? cleanQuestion : translatedQuestion,
+    questionHi: isSourceEn ? translatedQuestion : cleanQuestion,
+    optionsEn: isSourceEn ? cleanOptions : translatedOptions,
+    optionsHi: isSourceEn ? translatedOptions : cleanOptions,
+    explanationEn: isSourceEn ? cleanExplanation : translatedExplanation,
+    explanationHi: isSourceEn ? translatedExplanation : cleanExplanation,
+    translationStatus: 'complete' as const,
+    translatedAt: nowIso
+  };
+}
+
+/**
+ * POST /api/admin/translate-question
+ * Server-side bilingual translation endpoint protected by Admin verification.
+ */
+apiRouter.post('/admin/translate-question', async (req: Request, res: Response): Promise<void> => {
+  const authResult = await verifyAdminRequestAuth(req);
+  if (!authResult.authorized) {
+    res.status(authResult.status).json({
+      ok: false,
+      code: authResult.code || 'UNAUTHENTICATED',
+      error: authResult.error || 'Admin authorization required.'
+    });
+    return;
+  }
+
+  const ai = getServerGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      ok: false,
+      code: 'SERVER_UNAVAILABLE',
+      error: 'Translation service is not configured on the server (missing GEMINI_API_KEY).'
+    });
+    return;
+  }
+
+  try {
+    const body = req.body || {};
+    const options = Array.isArray(body.options) ? body.options : [];
+    if (!body.question || options.length !== 4) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_INPUT',
+        error: 'Valid question text and 4 options are required for translation.'
+      });
+      return;
+    }
+
+    const translated = await translateSingleQuestionWithGemini(ai, {
+      question: String(body.question),
+      options: [String(options[0]), String(options[1]), String(options[2]), String(options[3])],
+      explanation: typeof body.explanation === 'string' ? body.explanation : '',
+      sourceLanguage: body.sourceLanguage === 'hi' ? 'hi' : body.sourceLanguage === 'en' ? 'en' : undefined
+    });
+
+    res.status(200).json({ ok: true, translated });
+  } catch (err: any) {
+    const msg = err?.message || String(err || 'Translation failed.');
+    const lower = msg.toLowerCase();
+    if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')) {
+      res.status(429).json({ ok: false, code: 'QUOTA_EXCEEDED', error: 'Translation API rate/quota limit reached. Please retry shortly.' });
+      return;
+    }
+    if (msg.startsWith('INVALID_INPUT')) {
+      res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: msg });
+      return;
+    }
+    res.status(502).json({
+      ok: false,
+      code: 'TRANSLATION_FAILED',
+      error: msg
+    });
+  }
+});
+
+/**
+ * POST /api/admin/translate-questions-batch
+ * Bounded batch translation (max 20 per call) for bulk import & Admin Question Library sync.
+ */
+apiRouter.post('/admin/translate-questions-batch', async (req: Request, res: Response): Promise<void> => {
+  const authResult = await verifyAdminRequestAuth(req);
+  if (!authResult.authorized) {
+    res.status(authResult.status).json({
+      ok: false,
+      code: authResult.code || 'UNAUTHENTICATED',
+      error: authResult.error || 'Admin authorization required.'
+    });
+    return;
+  }
+
+  const ai = getServerGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      ok: false,
+      code: 'SERVER_UNAVAILABLE',
+      error: 'Translation service is not configured on the server (missing GEMINI_API_KEY).',
+      results: []
+    });
+    return;
+  }
+
+  const rawItems = Array.isArray(req.body?.questions) ? req.body.questions : [];
+  if (rawItems.length === 0) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_INPUT',
+      error: 'No questions supplied for batch translation.',
+      results: []
+    });
+    return;
+  }
+
+  const bounded = rawItems.slice(0, 20);
+  const results: Array<{
+    id?: number;
+    ok: boolean;
+    translated?: Awaited<ReturnType<typeof translateSingleQuestionWithGemini>>;
+    errorMessage?: string;
+  }> = [];
+
+  for (const item of bounded) {
+    const opts = Array.isArray(item?.options) ? item.options : [];
+    if (!item?.question || opts.length !== 4) {
+      results.push({
+        id: item?.id,
+        ok: false,
+        errorMessage: 'Question text or 4 options missing.'
+      });
+      continue;
+    }
+    try {
+      const translated = await translateSingleQuestionWithGemini(ai, {
+        question: String(item.question),
+        options: [String(opts[0]), String(opts[1]), String(opts[2]), String(opts[3])],
+        explanation: typeof item.explanation === 'string' ? item.explanation : '',
+        sourceLanguage: item.sourceLanguage === 'hi' ? 'hi' : item.sourceLanguage === 'en' ? 'en' : undefined
+      });
+      results.push({ id: item?.id, ok: true, translated });
+    } catch (err: any) {
+      results.push({
+        id: item?.id,
+        ok: false,
+        errorMessage: err?.message || 'Translation failed for this item.'
+      });
+    }
+  }
+
+  res.status(200).json({ ok: true, results });
+});
+
 

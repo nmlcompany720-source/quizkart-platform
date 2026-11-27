@@ -8,7 +8,7 @@ import {
   Check
 } from 'lucide-react';
 import { Question, DailyPrizeItem, PoolBreakdown } from '../types';
-import { HINDI_QUESTION_MAP } from '../data/quizTranslations';
+import { getLocalizedQuestionContent, normalizeQuestionBilingualFields } from '../utils/questionLocalization';
 import { PreQuizOnboarding } from './PreQuizOnboarding';
 import { soundFx } from '../utils/audio';
 import { 
@@ -102,6 +102,9 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
     try {
       localStorage.setItem('quizkart_selected_language', lang);
       sessionStorage.setItem('quizkart_selected_language', lang);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('quizkart_language_changed', { detail: { language: lang } }));
+      }
     } catch {}
     setSelectedLanguage(lang);
   };
@@ -161,7 +164,7 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
 
       if (stemNorm) seenStems.add(stemNorm);
       if (idNorm) seenIds.add(idNorm);
-      unique.push(q);
+      unique.push(normalizeQuestionBilingualFields(q));
     }
     return unique;
   }, [questions]);
@@ -658,14 +661,15 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
                   </button>
                 </div>
 
-                {currentQuestion ? (
-                  <h2 className="text-xl sm:text-2xl lg:text-3xl font-bold text-slate-900 leading-relaxed tracking-tight">
-                    <span className="mr-2 font-black">{currentIndex + 1}.</span>
-                    {selectedLanguage === 'Hindi' && HINDI_QUESTION_MAP[currentQuestion.id]
-                      ? HINDI_QUESTION_MAP[currentQuestion.id].question
-                      : currentQuestion.question}
-                  </h2>
-                ) : (
+                {currentQuestion ? (() => {
+                  const localized = getLocalizedQuestionContent(currentQuestion, selectedLanguage);
+                  return (
+                    <h2 className="text-xl sm:text-2xl lg:text-3xl font-bold text-slate-900 leading-relaxed tracking-tight">
+                      <span className="mr-2 font-black">{currentIndex + 1}.</span>
+                      {localized.question}
+                    </h2>
+                  );
+                })() : (
                   <div className="py-8 text-center space-y-3">
                     <h2 className="text-2xl font-bold text-slate-900">
                       0 Active Questions
@@ -679,11 +683,8 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
 
               {/* 4 Option Cards (A, B, C, D): Pure White (#FFFFFF) background always. When selected, Primary Brand Gradient applied strictly to OUTLINE BORDER only */}
               {currentQuestion && (() => {
-                const rawOptions = (currentQuestion.options && currentQuestion.options.length === 4)
-                  ? currentQuestion.options
-                  : (selectedLanguage === 'Hindi' && HINDI_QUESTION_MAP[currentQuestion.id]
-                    ? HINDI_QUESTION_MAP[currentQuestion.id].options
-                    : currentQuestion.options) || [];
+                const localized = getLocalizedQuestionContent(currentQuestion, selectedLanguage);
+                const rawOptions = localized.options;
                 const letters = ['A', 'B', 'C', 'D'];
 
                 return (

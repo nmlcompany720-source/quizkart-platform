@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, 
   Building2, 
@@ -19,7 +19,7 @@ interface WithdrawModalProps {
   withdrawableBalance?: number;
   userName: string;
   userPhone: string;
-  onSubmitWithdrawal: (withdrawal: Omit<WithdrawalRequest, 'id' | 'timestamp' | 'status'>) => void;
+  onSubmitWithdrawal: (withdrawal: Omit<WithdrawalRequest, 'id' | 'timestamp' | 'status'>) => Promise<{ success: boolean; error?: string; withdrawal?: WithdrawalRequest } | void | undefined> | void;
 }
 
 export const WithdrawModal: React.FC<WithdrawModalProps> = ({
@@ -31,27 +31,54 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
   userPhone,
   onSubmitWithdrawal
 }) => {
+  const safeWalletBalance = Math.max(0, Number(walletBalance) || 0);
   const effectiveWithdrawable = withdrawableBalance !== undefined
-    ? Math.min(Math.max(0, Number(withdrawableBalance) || 0), Math.max(0, Number(walletBalance) || 0))
-    : Math.max(0, Number(walletBalance) || 0);
+    ? Math.min(Math.max(0, Number(withdrawableBalance) || 0), safeWalletBalance)
+    : safeWalletBalance;
+  const depositedNonWithdrawable = Math.max(0, safeWalletBalance - effectiveWithdrawable);
+
+  const getInitialAmount = (eligible: number) => {
+    if (eligible >= 100) return 100;
+    return 0;
+  };
 
   const [accountHolderName, setAccountHolderName] = useState(userName || '');
   const [accountNumber, setAccountNumber] = useState('');
   const [confirmAccountNumber, setConfirmAccountNumber] = useState('');
   const [ifscCode, setIfscCode] = useState('');
-  const [amount, setAmount] = useState<number>(effectiveWithdrawable >= 10 && effectiveWithdrawable < 100 ? effectiveWithdrawable : 100);
+  const [amount, setAmount] = useState<number>(() => getInitialAmount(effectiveWithdrawable));
   const [errorMsg, setErrorMsg] = useState('');
   const [showSuccessAlert, setShowSuccessAlert] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setErrorMsg('');
+      setIsSubmitting(false);
+      setAmount(getInitialAmount(effectiveWithdrawable));
+    }
+  }, [isOpen, effectiveWithdrawable]);
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setErrorMsg('');
 
-    // Transaction Limits: Min ₹10 – Max ₹5000
-    if (isNaN(amount) || amount < 10) {
-      setErrorMsg('Minimum withdrawal amount is ₹10.');
+    // Transaction Limits: Min ₹100 – Max ₹5000
+    if (amount > 0 && amount < 100) {
+      setErrorMsg('Minimum withdrawal amount is ₹100.');
+      return;
+    }
+
+    if (effectiveWithdrawable < 100) {
+      setErrorMsg('Minimum ₹100 eligible winnings are required to withdraw.');
+      return;
+    }
+
+    if (isNaN(amount) || amount < 100) {
+      setErrorMsg('Minimum withdrawal amount is ₹100.');
       return;
     }
 
@@ -92,26 +119,41 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
       return;
     }
 
-    soundFx.playSuccess();
-    onSubmitWithdrawal({
-      userName,
-      phone: userPhone,
-      accountHolderName: accountHolderName.trim(),
-      accountNumber: cleanAcc,
-      ifscCode: cleanIfsc,
-      amount: Number(amount)
-    });
+    setIsSubmitting(true);
+    try {
+      const res = await onSubmitWithdrawal({
+        userName,
+        phone: userPhone,
+        accountHolderName: accountHolderName.trim(),
+        accountNumber: cleanAcc,
+        ifscCode: cleanIfsc,
+        amount: Number(amount)
+      });
 
-    setShowSuccessAlert(true);
-    setTimeout(() => {
-      onClose();
-      setShowSuccessAlert(false);
-      setAccountNumber('');
-      setConfirmAccountNumber('');
-    }, 3200);
+      if (res && res.success === false) {
+        setErrorMsg(res.error || 'Unable to submit withdrawal request.');
+        soundFx.playWrong();
+        return;
+      }
+
+      soundFx.playSuccess();
+      setShowSuccessAlert(true);
+      setTimeout(() => {
+        onClose();
+        setShowSuccessAlert(false);
+        setAccountNumber('');
+        setConfirmAccountNumber('');
+      }, 3200);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to submit withdrawal request.');
+      soundFx.playWrong();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const remainingBalance = Math.max(0, effectiveWithdrawable - (Number(amount) || 0));
+  const remainingTotalWallet = Math.max(0, safeWalletBalance - (Number(amount) || 0));
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto animate-in fade-in duration-200">
@@ -169,6 +211,14 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
             {/* Balance Overview Card */}
             <div className="p-3.5 rounded-2xl bg-white border border-slate-200 space-y-2 text-xs" style={{ backgroundColor: '#FFFFFF' }}>
               <div className="flex items-center justify-between text-slate-600">
+                <span className="font-medium">Total Wallet Balance</span>
+                <span className="font-bold text-slate-900">₹{safeWalletBalance}</span>
+              </div>
+              <div className="flex items-center justify-between text-slate-600">
+                <span className="font-medium">Deposited Funds (Non-Withdrawable)</span>
+                <span className="font-bold text-slate-500">₹{depositedNonWithdrawable}</span>
+              </div>
+              <div className="flex items-center justify-between pt-2 border-t border-slate-200 text-slate-600">
                 <span className="font-medium">Available Withdrawal Balance</span>
                 <span className="font-bold text-emerald-600" style={{ color: '#16A34A' }}>₹{effectiveWithdrawable}</span>
               </div>
@@ -182,13 +232,19 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                 <span className="font-medium">Net Remaining Balance</span>
                 <span className="font-bold text-emerald-600" style={{ color: '#16A34A' }}>₹{remainingBalance}</span>
               </div>
+              {amount > 0 && amount <= effectiveWithdrawable && (
+                <div className="flex items-center justify-between text-slate-500">
+                  <span className="text-[11px] font-medium">Remaining Total Wallet Balance</span>
+                  <span className="text-[11px] font-bold text-slate-700">₹{remainingTotalWallet}</span>
+                </div>
+              )}
               <div className="flex items-center justify-between pt-2 border-t border-slate-200 text-slate-600">
                 <span className="font-medium">Transaction Limits</span>
                 <span 
                   className="px-2.5 py-0.5 rounded-full text-[11px] font-bold text-white shadow-2xs"
                   style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
                 >
-                  Min ₹10 - Max ₹5000
+                  Min ₹100 - Max ₹5000
                 </span>
               </div>
             </div>
@@ -206,42 +262,72 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                 Withdrawal Amount (₹)
               </label>
               <div className="flex items-center gap-2">
-                {[100, 250, 500, 1000].map((quickAmt) => (
-                  <button
-                    key={quickAmt}
-                    type="button"
-                    onClick={() => {
-                      soundFx.playClick();
-                      setAmount(quickAmt);
-                    }}
-                    className={`flex-1 py-1.5 text-xs font-bold rounded-xl transition-all cursor-pointer ${
-                      amount === quickAmt
-                        ? 'text-white shadow-xs'
-                        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                    }`}
-                    style={
-                      amount === quickAmt
-                        ? { background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }
-                        : undefined
-                    }
-                  >
-                    ₹{quickAmt}
-                  </button>
-                ))}
+                {[100, 250, 500, 1000].map((quickAmt) => {
+                  const isIneligible = quickAmt > effectiveWithdrawable;
+                  const isSelected = !isIneligible && amount === quickAmt;
+                  return (
+                    <button
+                      key={quickAmt}
+                      type="button"
+                      aria-disabled={isIneligible}
+                      onClick={() => {
+                        if (isIneligible) {
+                          soundFx.playWrong();
+                          setErrorMsg(
+                            `₹${quickAmt} exceeds your eligible settled winnings of ₹${effectiveWithdrawable}. Deposited funds cannot be withdrawn.`
+                          );
+                          return;
+                        }
+                        soundFx.playClick();
+                        setErrorMsg('');
+                        setAmount(quickAmt);
+                      }}
+                      className={`flex-1 py-1.5 text-xs font-bold rounded-xl transition-all ${
+                        isSelected
+                          ? 'text-white shadow-xs cursor-pointer'
+                          : isIneligible
+                            ? 'border border-slate-200 bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
+                            : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer'
+                      }`}
+                      style={
+                        isSelected
+                          ? { background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }
+                          : undefined
+                      }
+                    >
+                      ₹{quickAmt}
+                    </button>
+                  );
+                })}
               </div>
               <div className="relative mt-1">
                 <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-400">₹</span>
                 <input
                   type="number"
-                  min={10}
-                  max={Math.min(5000, walletBalance)}
+                  min={100}
+                  max={5000}
                   required
-                  value={amount}
-                  onChange={(e) => setAmount(Number(e.target.value))}
+                  value={amount || ''}
+                  onChange={(e) => {
+                    const nextVal = Number(e.target.value);
+                    setAmount(Number.isFinite(nextVal) ? nextVal : 0);
+                    if (nextVal > effectiveWithdrawable) {
+                      setErrorMsg(
+                        `Withdrawal is permitted only from settled contest winnings. You have ₹${effectiveWithdrawable} in eligible winnings available. Deposited funds cannot be withdrawn directly.`
+                      );
+                    } else {
+                      setErrorMsg('');
+                    }
+                  }}
                   className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-xl text-slate-900 font-bold outline-none focus:border-indigo-500"
-                  placeholder="Enter amount between ₹10 and ₹5000"
+                  placeholder={effectiveWithdrawable >= 100 ? `Enter amount ₹100 – ₹${Math.min(5000, effectiveWithdrawable)}` : 'Minimum ₹100 eligible winnings required'}
                 />
               </div>
+              {amount > effectiveWithdrawable && (
+                <p className="text-[11px] font-semibold text-rose-600">
+                  Requested ₹{amount} exceeds your eligible winnings of ₹{effectiveWithdrawable}.
+                </p>
+              )}
             </div>
 
             {/* Account Holder Name */}
@@ -317,10 +403,11 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
               <button
                 type="submit"
                 id="submit-withdrawal-btn"
+                disabled={isSubmitting}
                 className="w-full py-3 px-6 rounded-xl text-white text-xs font-bold tracking-wide shadow-md hover:opacity-95 active:scale-[0.99] transition-all flex items-center justify-center gap-2 cursor-pointer"
                 style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
               >
-                <span>Submit Withdrawal Request</span>
+                <span>{isSubmitting ? 'Processing Request...' : 'Submit Withdrawal Request'}</span>
               </button>
 
               <button

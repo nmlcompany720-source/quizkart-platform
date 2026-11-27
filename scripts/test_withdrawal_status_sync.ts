@@ -6,7 +6,7 @@ import {
   fetchWithdrawalsFromFirestore,
   subscribeToWithdrawalsFromFirestore
 } from '../src/firebase';
-import { formatWithdrawalId, formatDepositTimestamp } from '../src/utils/depositUtils';
+import { formatWithdrawalId, formatDepositTimestamp, getWithdrawalStatusMeta } from '../src/utils/depositUtils';
 import { WithdrawalRequest } from '../src/types';
 
 const root = process.cwd();
@@ -108,9 +108,8 @@ function reconcileUserWithdrawals(
   }));
 }
 
-function getUserHistoryBadgeText(status: WithdrawalRequest['status']): string {
-  const s = String(status || 'pending').toLowerCase();
-  return s === 'approved' ? 'SUCCESS' : s === 'rejected' ? 'REJECTED' : s === 'cancelled' ? 'CANCELLED' : 'PENDING';
+function getUserHistoryBadgeText(status: WithdrawalRequest['status'], payoutStatus?: WithdrawalRequest['payoutStatus']): string {
+  return getWithdrawalStatusMeta(status, payoutStatus).label;
 }
 
 async function runTests() {
@@ -183,7 +182,12 @@ async function runTests() {
   assert.equal(afterDeduct.nextWalletBalance, 140, 'Pending withdrawal reserves ₹60 from ₹200 -> ₹140');
   assert.equal(getUserHistoryBadgeText(pendingWth.status), 'PENDING');
   assert.match(firebaseSrc, /if \(!persistedToFirestore\)\s*\{\s*return\s*\{\s*success:\s*false/, 'submitWithdrawalTransaction must never report success if Firestore persistence failed');
-  assert.match(appSrc, /localStorage\.setItem\('quizkart_user_withdrawals_permanent',\s*JSON\.stringify\(permList\.filter[\s\S]*rolledBackList/, 'App.tsx must roll back localStorage pending cache when Firestore submit fails');
+  const handleAddWthBody = appSrc.slice(appSrc.indexOf('const handleAddWithdrawal ='));
+  assert.ok(
+    handleAddWthBody.indexOf('await submitWithdrawalTransaction(fullWithdrawal, currentSnap)') > 0 &&
+    handleAddWthBody.indexOf('await submitWithdrawalTransaction(fullWithdrawal, currentSnap)') < handleAddWthBody.indexOf("localStorage.setItem('quizkart_user_withdrawals_permanent'"),
+    'App.tsx must await Firestore submit BEFORE persisting pending cache so failed submit writes zero fake history'
+  );
   console.log('[PASS] TEST 1: Submit Withdrawal (PENDING) & non-silent Firestore persistence verified.');
 
   // ============================================================================
@@ -194,7 +198,10 @@ async function runTests() {
   assert.equal(approveRes.refunded, false);
   assert.equal(approveRes.nextWalletBalance, 140, 'Approval must not double-deduct wallet');
   assert.equal(approveRes.updatedWithdrawal.status, 'approved');
-  assert.equal(getUserHistoryBadgeText(approveRes.updatedWithdrawal.status), 'SUCCESS');
+  assert.equal(approveRes.updatedWithdrawal.payoutStatus, 'completed');
+  assert.equal(getUserHistoryBadgeText(approveRes.updatedWithdrawal.status, approveRes.updatedWithdrawal.payoutStatus), 'SUCCESS');
+  assert.equal(getUserHistoryBadgeText('approved', 'processing'), 'SUCCESS');
+  assert.equal(getUserHistoryBadgeText('approved', 'completed'), 'SUCCESS');
   assert.match(adminSrc, /const handleApproveWithdrawal = async \(id: string\)/, 'AdminPage handleApproveWithdrawal must await Firestore transaction');
   assert.match(adminSrc, /if \(!txRes\.success\)/, 'AdminPage must revert optimistic update if Firestore transaction fails');
   assert.match(firebaseSrc, /processWithdrawalStatusViaRestFallback/, 'processWithdrawalStatusTransaction must include atomic REST fallback for non-admin Auth sessions');
@@ -234,7 +241,7 @@ async function runTests() {
   assert.equal(reconciledAfterRefresh.length, 1, 'Orphan unpersisted local pending cache must be pruned after authoritative Firestore load');
   assert.equal(reconciledAfterRefresh[0].id, 'QK-WTH-1011');
   assert.equal(reconciledAfterRefresh[0].status, 'approved', 'Firestore approved status must override stale localStorage PENDING');
-  assert.equal(getUserHistoryBadgeText(reconciledAfterRefresh[0].status), 'SUCCESS');
+  assert.equal(getUserHistoryBadgeText(reconciledAfterRefresh[0].status, reconciledAfterRefresh[0].payoutStatus), 'SUCCESS');
   assert.match(txHistorySrc, /onAuthStateChanged\(auth,/, 'TransactionHistoryPage must react to Firebase Auth initialization');
   assert.match(txHistorySrc, /isPhantomCachedPending/, 'TransactionHistoryPage must prune phantom unpersisted PENDING cache items once Firestore loads');
   assert.match(appSrc, /if \(!\(isAdmin && isDeletedResolved\)\)/, 'App.tsx must not hide user history items when admin clears resolved view');

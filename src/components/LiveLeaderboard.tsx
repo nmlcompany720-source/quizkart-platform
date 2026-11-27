@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { 
-  Search, 
-  ShieldAlert
+  Search
 } from 'lucide-react';
 import { LeaderboardEntry, UserProfile, ActiveContest, DailyPrizeItem } from '../types';
 import { soundFx } from '../utils/audio';
@@ -133,8 +132,7 @@ export const LiveLeaderboard: React.FC<LiveLeaderboardProps> = ({
   const renderPrize = (entry: LeaderboardEntry) => {
     if (entry.securityBreached || entry.rewardText === 'Disqualified (Violation)') {
       return (
-        <span className="w-20 h-7 inline-flex items-center justify-center gap-1 text-[10px] font-bold text-rose-700 bg-rose-50 rounded-lg border border-rose-200 shadow-2xs whitespace-nowrap shrink-0">
-          <ShieldAlert className="w-3 h-3 text-rose-500 shrink-0" />
+        <span className="w-20 h-7 inline-flex items-center justify-center text-[10px] font-bold text-rose-700 bg-rose-50 rounded-lg border border-rose-200 shadow-2xs whitespace-nowrap shrink-0">
           Disqualified
         </span>
       );
@@ -281,13 +279,8 @@ export const LiveLeaderboard: React.FC<LiveLeaderboardProps> = ({
         <h2 className="text-xl sm:text-2xl font-black text-black tracking-tight text-center">
           Live Standings & Rankings
         </h2>
-        {activeContest && (
-          <p className="text-[11px] font-semibold text-slate-500">
-            {activeContest.title} • {activeContest.id}
-          </p>
-        )}
 
-        {syncError && (
+        {syncError && !/firestore|firebase|quota|resource-exhausted|permission-denied|insufficient permissions/i.test(syncError) && (
           <div className="px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
             {syncError}
           </div>

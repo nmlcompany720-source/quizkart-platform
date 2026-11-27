@@ -43,6 +43,10 @@
           "type": "number",
           "description": "Total cash winnings in Rupees"
         },
+        "winningsSpentOnEntries": {
+          "type": "number",
+          "description": "Cumulative contest entry fees deducted from settled winnings after deposited funds were exhausted"
+        },
         "productsWonCount": {
           "type": "number",
           "description": "Total physical products won"
@@ -413,15 +417,57 @@
           "description": "Unique withdrawal ID",
           "maxLength": 64
         },
+        "requestId": {
+          "type": "string",
+          "description": "Unique withdrawal Request ID",
+          "maxLength": 64
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID or internal user ID",
+          "maxLength": 128
+        },
+        "userId": {
+          "type": "string",
+          "description": "User identifier",
+          "maxLength": 128
+        },
         "userName": {
           "type": "string",
           "description": "Full name of contestant",
           "maxLength": 100
         },
+        "userEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Normalized email address of contestant",
+          "maxLength": 150
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Email address of contestant",
+          "maxLength": 150
+        },
         "phone": {
           "type": "string",
           "description": "Contact phone",
           "maxLength": 30
+        },
+        "accountHolderName": {
+          "type": "string",
+          "description": "Bank account holder name",
+          "maxLength": 120
+        },
+        "accountNumber": {
+          "type": "string",
+          "description": "Bank account number",
+          "maxLength": 30
+        },
+        "ifscCode": {
+          "type": "string",
+          "description": "Bank IFSC code",
+          "maxLength": 20
         },
         "amount": {
           "type": "number",
@@ -429,13 +475,51 @@
         },
         "status": {
           "type": "string",
-          "enum": ["pending", "approved", "rejected", "cancelled"],
-          "description": "Verification status",
+          "enum": ["pending", "approved", "processing", "completed", "success", "paid", "rejected", "cancelled"],
+          "description": "Withdrawal workflow status",
           "maxLength": 20
+        },
+        "payoutStatus": {
+          "type": "string",
+          "enum": ["pending", "processing", "completed", "failed", "refunded"],
+          "description": "Bank payout settlement stage",
+          "maxLength": 20
+        },
+        "adminActionBy": {
+          "type": "string",
+          "description": "Verified admin email that processed the request",
+          "maxLength": 150
+        },
+        "adminActionAt": {
+          "type": "string",
+          "description": "ISO timestamp of admin approval/rejection/cancellation",
+          "maxLength": 50
+        },
+        "walletDeducted": {
+          "type": "boolean",
+          "description": "Whether the reserved amount was deducted once"
+        },
+        "walletDeductedAmount": {
+          "type": "number",
+          "description": "Reserved deducted amount in Rupees"
+        },
+        "walletRefunded": {
+          "type": "boolean",
+          "description": "Whether rejected/cancelled amount was refunded once"
         },
         "timestamp": {
           "type": "string",
           "description": "Timestamp string",
+          "maxLength": 50
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO creation timestamp",
+          "maxLength": 50
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO last update timestamp",
           "maxLength": 50
         }
       },
@@ -451,6 +535,16 @@
           "description": "Ticket ID starting from QK-TK-1001",
           "maxLength": 60
         },
+        "ownerUid": {
+          "type": "string",
+          "description": "Authenticated user UID",
+          "maxLength": 128
+        },
+        "userId": {
+          "type": "string",
+          "description": "User profile or auth ID",
+          "maxLength": 128
+        },
         "userName": {
           "type": "string",
           "description": "User full name",
@@ -462,15 +556,75 @@
           "description": "User email address",
           "maxLength": 150
         },
+        "userPhone": {
+          "type": "string",
+          "description": "User phone number",
+          "maxLength": 30
+        },
         "category": {
           "type": "string",
           "description": "Query category",
           "maxLength": 60
         },
+        "relatedTransactionId": {
+          "type": "string",
+          "description": "Linked transaction or contest ID",
+          "maxLength": 128
+        },
+        "relatedTransactionDetails": {
+          "type": "string",
+          "description": "Human readable reference summary",
+          "maxLength": 300
+        },
+        "problemDescription": {
+          "type": "string",
+          "description": "User issue description",
+          "maxLength": 5000
+        },
+        "screenshotUrl": {
+          "type": "string",
+          "description": "Attached compressed screenshot image URL"
+        },
+        "imageUrls": {
+          "type": "array",
+          "description": "Optional list of attached compressed image URLs"
+        },
         "status": {
           "type": "string",
+          "enum": ["Open", "In Progress", "Resolved"],
           "description": "Ticket status",
           "maxLength": 30
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Epoch milliseconds timestamp of ticket creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of latest ticket update",
+          "maxLength": 50
+        },
+        "adminReply": {
+          "type": "string",
+          "description": "Latest admin response text",
+          "maxLength": 5000
+        },
+        "adminRepliedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds timestamp of latest admin reply"
+        },
+        "adminName": {
+          "type": "string",
+          "description": "Admin responder display name",
+          "maxLength": 100
+        },
+        "userReadAdminReply": {
+          "type": "boolean",
+          "description": "Whether the user has read the latest admin reply"
+        },
+        "messages": {
+          "type": "array",
+          "description": "Bidirectional user and admin conversation thread"
         }
       },
       "required": ["id", "userEmail", "category", "status"]

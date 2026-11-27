@@ -60,6 +60,14 @@ service cloud.firestore {
              data.timeTakenSeconds is number && data.timeTakenSeconds >= 0;
     }
 
+    function isValidSupportTicket(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.userEmail is string && data.userEmail.size() <= 150 &&
+             data.category is string && data.category.size() <= 60 &&
+             data.status is string && (data.status == 'Open' || data.status == 'In Progress' || data.status == 'Resolved') &&
+             (!('problemDescription' in data) || (data.problemDescription is string && data.problemDescription.size() <= 5000));
+    }
+
     // Connection test document
     match /test/connection {
       allow read: if true;
@@ -76,22 +84,30 @@ service cloud.firestore {
     match /users/{userId} {
       allow list: if isAdmin();
       allow get: if isAdmin() || (isSignedIn() && (
+        resource == null ||
         request.auth.uid == userId ||
-        (resource != null && (
-          resource.data.uid == request.auth.uid ||
-          (resource.data.email is string && resource.data.email == request.auth.token.email)
+        resource.data.uid == request.auth.uid ||
+        (resource.data.email is string && (
+          resource.data.email == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower())
         ))
       )) || (!isSignedIn() && isValidId(userId));
       allow create: if isValidId(userId) && (isAdmin() || (isSignedIn() && (
         request.auth.uid == userId ||
         incoming().uid == request.auth.uid ||
-        (incoming().email is string && incoming().email == request.auth.token.email)
+        (incoming().email is string && (
+          incoming().email == request.auth.token.email ||
+          (request.auth.token.email is string && incoming().email == request.auth.token.email.lower())
+        ))
       )) || (!isSignedIn() && isValidId(userId)));
       allow update: if isValidId(userId) && (isAdmin() || (isSignedIn() && (
         request.auth.uid == userId ||
         (resource != null && (
           resource.data.uid == request.auth.uid ||
-          (resource.data.email is string && resource.data.email == request.auth.token.email)
+          (resource.data.email is string && (
+            resource.data.email == request.auth.token.email ||
+            (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower())
+          ))
         ))
       )) || (!isSignedIn() && isValidId(userId)));
       allow delete: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
@@ -126,8 +142,21 @@ service cloud.firestore {
 
     // Financial Ledgers: /financial_ledgers/{ledgerId}
     match /financial_ledgers/{ledgerId} {
-      allow list: if isAdmin();
-      allow get: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid) || (!isSignedIn() && resource.data.ownerUid is string);
+      allow list: if isAdmin() || (isSignedIn() && (
+        resource.data.ownerUid == request.auth.uid ||
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        ))
+      )) || !isSignedIn();
+      allow get: if isAdmin() || (isSignedIn() && (
+        resource == null ||
+        resource.data.ownerUid == request.auth.uid ||
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        ))
+      )) || (!isSignedIn() && isValidId(ledgerId));
       allow create: if isValidId(ledgerId) && (isAdmin() || (isSignedIn() && incoming().ownerUid == request.auth.uid) || (!isSignedIn() && incoming().ownerUid is string && incoming().ownerUid.size() > 0));
       allow update, delete: if isAdmin();
     }
@@ -145,35 +174,67 @@ service cloud.firestore {
       allow list: if isAdmin() || (isSignedIn() && (
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
-        (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        ))
       )) || !isSignedIn();
       allow get: if isAdmin() || (isSignedIn() && (
+        resource == null ||
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
-        (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
-      )) || (!isSignedIn() && resource.data.ownerUid is string);
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        ))
+      )) || (!isSignedIn() && isValidId(attemptId));
       allow create: if isValidId(attemptId) && (isAdmin() || (isSignedIn() && (
         incoming().ownerUid == request.auth.uid ||
         incoming().userId == request.auth.uid ||
-        (incoming().userEmail is string && incoming().userEmail == request.auth.token.email)
+        (incoming().userEmail is string && (
+          incoming().userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && incoming().userEmail == request.auth.token.email.lower())
+        ))
       )) || (!isSignedIn() && incoming().ownerUid is string && incoming().ownerUid.size() > 0));
       allow update: if isValidId(attemptId) && (isAdmin() || (isSignedIn() && (
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
-        (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        ))
       )) || (!isSignedIn() && resource.data.ownerUid is string));
       allow delete: if isAdmin();
     }
 
     // Contest Settlements (Idempotent payouts): /contest_settlements/{settlementId}
-    // Protected: Read restricted to owner/admin. Creation requires verified ownerUid and valid prize.
+    // Protected: Read restricted to owner/admin. Creation requires verified owner/email and valid prize.
     match /contest_settlements/{settlementId} {
-      allow list: if isAdmin();
-      allow get: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid) || (!isSignedIn() && resource.data.ownerUid is string);
+      allow list: if isAdmin() || (isSignedIn() && (
+        resource.data.ownerUid == request.auth.uid ||
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        ))
+      )) || !isSignedIn();
+      allow get: if isAdmin() || (isSignedIn() && (
+        resource == null ||
+        resource.data.ownerUid == request.auth.uid ||
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        ))
+      )) || (!isSignedIn() && isValidId(settlementId));
       allow create: if isValidId(settlementId) && (
         isAdmin() || (
           isSignedIn() &&
-          incoming().ownerUid == request.auth.uid &&
+          (
+            incoming().ownerUid == request.auth.uid ||
+            (incoming().userEmail is string && (
+              incoming().userEmail == request.auth.token.email ||
+              (request.auth.token.email is string && incoming().userEmail == request.auth.token.email.lower())
+            ))
+          ) &&
           incoming().prizeRupees is number &&
           incoming().prizeRupees > 0
         ) || (
@@ -197,28 +258,111 @@ service cloud.firestore {
       allow list: if isAdmin() || (isSignedIn() && (
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
-        (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        )) ||
+        (resource.data.email is string && (
+          resource.data.email == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower())
+        ))
       )) || !isSignedIn();
       allow get: if isAdmin() || (isSignedIn() && (
+        resource == null ||
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
-        (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        )) ||
+        (resource.data.email is string && (
+          resource.data.email == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower())
+        ))
       )) || (!isSignedIn() && isValidId(depositId));
       allow create: if isValidId(depositId) && (isAdmin() || (isSignedIn() && (
         incoming().ownerUid == request.auth.uid ||
         incoming().userId == request.auth.uid ||
-        (incoming().userEmail is string && incoming().userEmail == request.auth.token.email)
+        (incoming().userEmail is string && (
+          incoming().userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && incoming().userEmail == request.auth.token.email.lower())
+        )) ||
+        (incoming().email is string && (
+          incoming().email == request.auth.token.email ||
+          (request.auth.token.email is string && incoming().email == request.auth.token.email.lower())
+        ))
       )) || (!isSignedIn() && isValidId(depositId)));
       allow update: if isValidId(depositId) && (isAdmin() || (isSignedIn() && (
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
-        (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        )) ||
+        (resource.data.email is string && (
+          resource.data.email == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower())
+        ))
       )) || (!isSignedIn() && isValidId(depositId)));
       allow delete: if isAdmin();
     }
 
     // Withdrawal Requests: /withdrawals/{withdrawalId}
     match /withdrawals/{withdrawalId} {
+      allow list: if isAdmin() || (isSignedIn() && (
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.userId == request.auth.uid ||
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        )) ||
+        (resource.data.email is string && (
+          resource.data.email == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower())
+        ))
+      )) || !isSignedIn();
+      allow get: if isAdmin() || (isSignedIn() && (
+        resource == null ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.userId == request.auth.uid ||
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        )) ||
+        (resource.data.email is string && (
+          resource.data.email == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower())
+        ))
+      )) || (!isSignedIn() && isValidId(withdrawalId));
+      allow create: if isValidId(withdrawalId) && (isAdmin() || (isSignedIn() && (
+        incoming().ownerUid == request.auth.uid ||
+        incoming().userId == request.auth.uid ||
+        (incoming().userEmail is string && (
+          incoming().userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && incoming().userEmail == request.auth.token.email.lower())
+        )) ||
+        (incoming().email is string && (
+          incoming().email == request.auth.token.email ||
+          (request.auth.token.email is string && incoming().email == request.auth.token.email.lower())
+        ))
+      )) || (!isSignedIn() && isValidId(withdrawalId)));
+      allow update: if isValidId(withdrawalId) && (isAdmin() || (isSignedIn() && (
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.userId == request.auth.uid ||
+        (resource.data.userEmail is string && (
+          resource.data.userEmail == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.userEmail == request.auth.token.email.lower())
+        )) ||
+        (resource.data.email is string && (
+          resource.data.email == request.auth.token.email ||
+          (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower())
+        ))
+      )) || (!isSignedIn() && isValidId(withdrawalId)));
+      allow delete: if isAdmin();
+    }
+
+    // Support Tickets: /support_tickets/{ticketId}
+    match /support_tickets/{ticketId} {
       allow list: if isAdmin() || (isSignedIn() && (
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
@@ -229,35 +373,22 @@ service cloud.firestore {
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
         (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
-      )) || (!isSignedIn() && isValidId(withdrawalId));
-      allow create: if isValidId(withdrawalId) && (isAdmin() || (isSignedIn() && (
+      )) || (!isSignedIn() && isValidId(ticketId));
+      allow create: if isValidId(ticketId) && isValidSupportTicket(incoming()) && (isAdmin() || (isSignedIn() && (
         incoming().ownerUid == request.auth.uid ||
         incoming().userId == request.auth.uid ||
         (incoming().userEmail is string && incoming().userEmail == request.auth.token.email)
-      )) || (!isSignedIn() && isValidId(withdrawalId)));
-      allow update: if isValidId(withdrawalId) && (isAdmin() || (isSignedIn() && (
+      )) || (!isSignedIn() && isValidId(ticketId)));
+      allow update: if isValidId(ticketId) && isValidSupportTicket(incoming()) && (isAdmin() || (isSignedIn() && (
         resource.data.ownerUid == request.auth.uid ||
         resource.data.userId == request.auth.uid ||
         (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
-      )) || (!isSignedIn() && isValidId(withdrawalId)));
-      allow delete: if isAdmin();
-    }
-
-    // Support Tickets: /support_tickets/{ticketId}
-    match /support_tickets/{ticketId} {
-      allow list: if isAdmin() || (isSignedIn() && (
-        resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email
-      ));
-      allow get: if isAdmin() || (isSignedIn() && (
-        resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email
-      ));
-      allow create: if isValidId(ticketId) && (isAdmin() || (isSignedIn() && (
-        incoming().userEmail is string && incoming().userEmail == request.auth.token.email
-      )));
-      allow update: if isValidId(ticketId) && (isAdmin() || (isSignedIn() && (
-        resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email
-      )));
-      allow delete: if isAdmin();
+      )) || (!isSignedIn() && isValidId(ticketId)));
+      allow delete: if isAdmin() || (isSignedIn() && (
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.userId == request.auth.uid ||
+        (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
+      )) || (!isSignedIn() && isValidId(ticketId));
     }
   }
 }

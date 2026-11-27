@@ -4,7 +4,6 @@ import {
   Gift, 
   Trophy, 
   PieChart, 
-  Plus, 
   Trash2, 
   Edit3, 
   CheckCircle2, 
@@ -22,7 +21,6 @@ import {
   AlertCircle,
   FileCheck,
   ShieldCheck,
-  ShieldAlert,
   Copy,
   Zap,
   Lock,
@@ -30,7 +28,6 @@ import {
   ChevronUp,
   ChevronLeft,
   ChevronRight,
-  Download,
   Terminal,
   Layers,
   Filter,
@@ -52,7 +49,9 @@ import {
   Headphones,
   LifeBuoy,
   Ticket,
-  Send
+  Send,
+  Languages,
+  RefreshCw
 } from 'lucide-react';
 import { 
   Question, 
@@ -98,6 +97,14 @@ import {
   ALLOWED_DIFFICULTIES
 } from '../utils/aiQuestionParser';
 import { questionPoolManager, getBlockAssignedUserId, createInitialUserBlocksFromPool, getQuestionCorrectIndex, getQuestionCorrectKey } from '../utils/questionPoolManager';
+import {
+  detectTextLanguage,
+  normalizeQuestionBilingualFields,
+  hasCompleteBilingualTranslation,
+  requestQuestionTranslationFromServer,
+  requestBatchQuestionTranslationFromServer,
+  applyTranslatedPayloadToQuestion
+} from '../utils/questionLocalization';
 import { ContestManagerTab } from './ContestManagerTab';
 import { safeCopyToClipboard } from '../utils/clipboard';
 import { compressImage, normalizeImageUrl, isGifImage } from '../utils/imageCompressor';
@@ -110,6 +117,8 @@ import {
 import { 
   auth,
   AUTHORIZED_ADMIN_EMAIL,
+  getActiveAdminAuthContext,
+  isFirebaseVerifiedAdmin,
   getAuthPersistenceStatus,
   signInAdminWithGoogle,
   verifyAdminSessionAndLoadUsers,
@@ -130,6 +139,7 @@ import {
   deleteSupportTicketFromFirestore,
   fetchSupportTicketsFromFirestore,
   saveSupportTicketToFirestore,
+  subscribeToSupportTicketsFromFirestore,
   saveBannerSlidesToFirestore,
   saveQuestionToFirestore,
   removeQuestionFromFirestore,
@@ -141,8 +151,12 @@ import {
   fetchDepositsWithStatusFromFirestore,
   subscribeToDepositsFromFirestore,
   fetchWithdrawalsWithStatusFromFirestore,
-  subscribeToWithdrawalsFromFirestore,
-  fetchUserProfile
+  fetchAllUsersWithStatusFromFirestore,
+  fetchUserProfile,
+  isQuotaOrTransientError,
+  fetchSecurityBreachedAttemptsFromFirestore,
+  subscribeToSecurityIncidentsFromFirestore,
+  updateSecurityIncidentReviewInFirestore
 } from '../firebase';
 import { contestBackend, mapEntriesToLeaderboard } from '../backend/contestEngine';
 import { 
@@ -151,67 +165,264 @@ import {
   formatWithdrawalId, 
   formatDepositTimestamp, 
   formatTicketId,
-  getCurrentFormattedTimestamp,
   addDeletedDepositId,
   getDeletedDepositIds,
   addDeletedWithdrawalId,
   getDeletedWithdrawalIds,
   isTicketDeleted,
-  addDeletedTicketId
+  addDeletedTicketId,
+  mergeSupportTicketsList
 } from '../utils/depositUtils';
 import { getActiveDepositQr, setActiveDepositQr, QR_ADMIN_SECURITY_PASSWORD } from '../utils/qrConfig';
 import { WithdrawalApprovalsTab } from './WithdrawalApprovalsTab';
 
-const DEFAULT_SECURITY_LOGS: SecurityViolationLog[] = [
-  {
-    id: 'SEC-8912',
-    userName: 'Vikram Mehta',
-    city: 'Pune',
-    phone: '+91 98220 14890',
-    timestamp: '18 mins ago',
-    violationType: 'Tab switch / Secondary monitor blur detected',
-    severity: 'Critical (Disqualified)',
-    actionTaken: 'Immediate Auto-Submit with 0 Points & Integrity Flagged',
-    deviceInfo: 'Desktop Chrome 124 • Secondary Monitor Blur',
-    status: 'Flagged'
-  },
-  {
-    id: 'SEC-8911',
-    userName: 'Kunal Singhania',
-    city: 'Delhi',
-    phone: '+91 98114 90214',
-    timestamp: '42 mins ago',
-    violationType: 'Developer Inspect Shortcut (F12) Trapped',
-    severity: 'Critical (Disqualified)',
-    actionTaken: 'Immediate Auto-Submit with 0 Points & Integrity Flagged',
-    deviceInfo: 'Windows PC • Keyboard Trap Intercept',
-    status: 'Flagged'
-  },
-  {
-    id: 'SEC-8910',
-    userName: 'Ananya Roy',
-    city: 'Kolkata',
-    phone: '+91 94331 67801',
-    timestamp: '1 hr ago',
-    violationType: 'Screenshot Attempt Blocked (PrintScreen key)',
-    severity: 'High (Forced Termination)',
-    actionTaken: 'Immediate Auto-Submit with 0 Points & Integrity Flagged',
-    deviceInfo: 'MacBook Air • OS Clipboard Intercept',
-    status: 'Reviewed'
-  },
-  {
-    id: 'SEC-8909',
-    userName: 'Harsh Vardhan',
-    city: 'Lucknow',
-    phone: '+91 99351 22894',
-    timestamp: '3 hrs ago',
-    violationType: 'Window Focus Lost / Split Screen Interaction',
-    severity: 'Critical (Disqualified)',
-    actionTaken: 'Immediate Auto-Submit with 0 Points & Integrity Flagged',
-    deviceInfo: 'Android 14 • Chrome Multi-Window',
-    status: 'Reviewed'
+const DEMO_SECURITY_SEED_SIGNATURES = new Set([
+  'SEC-8912|Vikram Mehta',
+  'SEC-8911|Kunal Singhania',
+  'SEC-8910|Ananya Roy',
+  'SEC-8909|Harsh Vardhan'
+]);
+
+const SIMULATED_SECURITY_NAMES = new Set([
+  'Siddharth Rao',
+  'Pooja Bhatt',
+  'Manish Agrawal',
+  'Alok Verma',
+  'Divya Sen'
+]);
+
+const SIMULATED_SECURITY_DEVICES = new Set([
+  'Desktop Windows 11 • Chromium Keyboard Trap',
+  'Desktop Mac OS • Multi-Monitor Blur',
+  'Laptop Keyboard • OS Clipboard Intercept',
+  'Mobile Android • Overlay Detection Engine'
+]);
+
+const isDemoOrSimulatedSecurityLog = (log: unknown): boolean => {
+  if (!log || typeof log !== 'object') return true;
+  const item = log as Record<string, any>;
+  if (!item.id) return true;
+  if (item.isDemo === true || item.isTest === true || item.isSimulated === true) return true;
+
+  const rawId = String(item.id || '').trim();
+  const attemptId = String(item.attemptId || '').trim();
+  const userName = String(item.userName || '').trim();
+  const email = String(item.userEmail || '').trim().toLowerCase();
+  const ownerUid = String(item.ownerUid || item.userId || '').trim().toLowerCase();
+  const deviceInfo = String(item.deviceInfo || '').trim();
+
+  if (attemptId.startsWith('ATT-DEMO-') || rawId.startsWith('ATT-DEMO-') || /^SEC-89\d\d$/i.test(rawId)) {
+    return true;
   }
-];
+
+  // Purge legacy unlinked local/seeded mock records that have neither a real attemptId nor Firestore origin
+  if (!attemptId && item.source !== 'firestore') {
+    return true;
+  }
+
+  const seedSig = `${rawId}|${userName}`;
+  if (DEMO_SECURITY_SEED_SIGNATURES.has(seedSig)) return true;
+
+  if (SIMULATED_SECURITY_NAMES.has(userName) && SIMULATED_SECURITY_DEVICES.has(deviceInfo)) {
+    return true;
+  }
+
+  if (
+    ownerUid.startsWith('demo-') ||
+    ownerUid.startsWith('seed-') ||
+    ownerUid.startsWith('test_uid_') ||
+    isConfirmedFakeDisplayUser({ id: String(item.userId || ''), customUserId: String(item.userId || ''), name: userName }) ||
+    isDemoSeedUser({ email, uid: ownerUid, id: String(item.userId || ''), name: userName })
+  ) {
+    return true;
+  }
+
+  return false;
+};
+
+const filterRealSecurityLogs = (logs: unknown): SecurityViolationLog[] => {
+  if (!Array.isArray(logs)) return [];
+  return logs.filter((log): log is SecurityViolationLog => !isDemoOrSimulatedSecurityLog(log));
+};
+
+const mergeSecurityAuditLogs = (
+  firestoreLogs: SecurityViolationLog[],
+  localLogs: SecurityViolationLog[]
+): SecurityViolationLog[] => {
+  const byKey = new Map<string, SecurityViolationLog>();
+  const cleanRemote = filterRealSecurityLogs(firestoreLogs);
+  const cleanLocal = filterRealSecurityLogs(localLogs);
+  const twoMinutesAgoMs = Date.now() - 2 * 60 * 1000;
+
+  // Keep only very recent in-flight genuine session breaches not yet emitted by Firestore
+  cleanLocal.forEach((item) => {
+    const key = String(item.attemptId || '').trim();
+    const submittedMs = new Date(item.submittedAt || 0).getTime();
+    if (key && item.source === 'local' && Number.isFinite(submittedMs) && submittedMs >= twoMinutesAgoMs) {
+      byKey.set(key, item);
+    }
+  });
+
+  cleanRemote.forEach((remote) => {
+    const key = String(remote.attemptId || remote.id).trim();
+    if (!key) return;
+    const localMatch = byKey.get(key);
+    byKey.set(key, {
+      ...(localMatch || {}),
+      ...remote,
+      incidentDisplayId: remote.incidentDisplayId || localMatch?.incidentDisplayId,
+      deviceInfo: remote.deviceInfo || localMatch?.deviceInfo || '',
+      deviceModel: remote.deviceModel || localMatch?.deviceModel
+    });
+  });
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    const ta = new Date(a.submittedAt || 0).getTime() || 0;
+    const tb = new Date(b.submittedAt || 0).getTime() || 0;
+    if (tb !== ta) return tb - ta;
+    return String(b.incidentDisplayId || b.id).localeCompare(String(a.incidentDisplayId || a.id));
+  });
+};
+
+const formatSecurityIncidentId = (
+  logOrId: Pick<SecurityViolationLog, 'id' | 'incidentDisplayId' | 'attemptId'> | string | number | undefined | null
+): string => {
+  if (logOrId && typeof logOrId === 'object') {
+    const explicit = String(logOrId.incidentDisplayId || '').trim().toUpperCase();
+    if (/^QK-SEC-\d{4,6}$/.test(explicit)) return explicit;
+    const strId = String(logOrId.id || logOrId.attemptId || '').trim();
+    if (/^QK-SEC-\d{4,6}$/i.test(strId)) return strId.toUpperCase();
+    return formatSecurityIncidentId(strId);
+  }
+
+  const strId = String(logOrId ?? '').trim();
+  if (!strId) return 'QK-SEC-0000';
+  const qkMatch = strId.match(/^QK-([A-Z0-9]{3})-([A-Z0-9]{4,6})$/i);
+  if (qkMatch) {
+    return `QK-${qkMatch[1].toUpperCase()}-${qkMatch[2].toUpperCase()}`;
+  }
+  const prefixedMatch = strId.match(/^([A-Za-z]{2,3})-([A-Za-z0-9]{1,4})$/);
+  if (prefixedMatch) {
+    const prefix = prefixedMatch[1].toUpperCase().padStart(3, 'X').slice(0, 3);
+    const suffix = prefixedMatch[2].toUpperCase().padStart(4, '0').slice(-4);
+    return `QK-${prefix}-${suffix}`;
+  }
+  // Legacy non-sequential keys: derive deterministic non-colliding fallback label while preserving source key
+  let hash = 0;
+  for (let i = 0; i < strId.length; i++) {
+    hash = (hash * 31 + strId.charCodeAt(i)) >>> 0;
+  }
+  const code = String(hash % 1000).padStart(3, '0');
+  return `QK-SEC-L${code}`;
+};
+
+const formatViolationReason = (rawReason?: string): string => {
+  if (!rawReason || !rawReason.trim()) return 'Not specified';
+  const cleaned = rawReason
+    .replace(/^\s*Proctor Violation:\s*/i, '')
+    .replace(/\bTeam\b[:\-\s]*/gi, '')
+    .replace(/\s*Auto-submitting test\.?\s*$/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned || 'Not specified';
+};
+
+const splitSecurityTimestamp = (rawTimestamp?: string): { date: string; time: string } => {
+  const raw = String(rawTimestamp || '').trim();
+  if (!raw) return { date: '—', time: '' };
+  if (raw.includes('|')) {
+    const [datePart, timePart] = raw.split('|');
+    return {
+      date: (datePart || '').trim() || '—',
+      time: (timePart || '').trim()
+    };
+  }
+  if (!/\b(min|mins|hr|hrs|sec|secs|just now)\b/i.test(raw)) {
+    const parsed = new Date(raw);
+    if (!isNaN(parsed.getTime())) {
+      const formatted = formatDepositTimestamp(raw);
+      if (formatted.includes('|')) {
+        const [datePart, timePart] = formatted.split('|');
+        return {
+          date: (datePart || '').trim() || raw,
+          time: (timePart || '').trim()
+        };
+      }
+    }
+  }
+  return { date: raw, time: '' };
+};
+
+const formatSecuritySeverityLabel = (severity?: string, status?: string, securityBreached?: boolean): string => {
+  if (securityBreached === false || /^cleared$/i.test(String(status || '').trim())) {
+    if (/high/i.test(String(severity || ''))) return 'High';
+    if (/warning/i.test(String(severity || ''))) return 'Warning';
+    return 'Critical';
+  }
+  const sev = String(severity || '').trim();
+  const st = String(status || '').trim();
+  if (/^disqualified$/i.test(st)) return 'Critical';
+  if (/disqualified/i.test(sev) || /disqualified/i.test(st)) {
+    return 'Disqualified';
+  }
+  if (/critical/i.test(sev)) return 'Critical';
+  if (/high/i.test(sev)) return 'High';
+  if (/warning/i.test(sev)) return 'Warning';
+  return sev || 'Unknown';
+};
+
+const formatConciseSecurityDevice = (deviceInfo?: string, deviceModel?: string): string => {
+  const raw = String(deviceInfo || '').trim();
+  const lower = raw.toLowerCase();
+  if (!raw && !deviceModel) return 'Unknown';
+
+  let deviceType = '';
+  if (/tablet|ipad|playbook|silk/.test(lower)) {
+    deviceType = 'Tablet';
+  } else if (/mobile|android|iphone|ipod|phone/.test(lower)) {
+    deviceType = 'Mobile';
+  } else if (/desktop|laptop|windows|mac|linux|web browser|browser|pc|cros/.test(lower)) {
+    deviceType = 'Desktop';
+  }
+
+  let browser = '';
+  const browserMatch = raw.match(/\b(Chrome|Edge|Firefox|Safari|Opera)(?:\s+(\d{1,3}))?\b/i);
+  if (browserMatch) {
+    const bName = browserMatch[1].charAt(0).toUpperCase() + browserMatch[1].slice(1).toLowerCase();
+    browser = browserMatch[2] ? `${bName} ${browserMatch[2]}` : bName;
+  }
+
+  const cleanModel = String(deviceModel || '').trim();
+  const parts = [deviceType, browser, cleanModel].filter(Boolean);
+  if (parts.length > 0) return parts.join(' • ');
+  return 'Unknown';
+};
+
+const maskIpAddress = (ip?: string): string => {
+  const clean = String(ip || '').trim();
+  if (!clean) return '';
+  if (clean.includes('.')) {
+    const parts = clean.split('.');
+    if (parts.length === 4) {
+      return `${parts[0]}.•••.•••.${parts[3]}`;
+    }
+  }
+  if (clean.includes(':')) {
+    const parts = clean.split(':');
+    return `${parts[0] || ''}:••••:••••:${parts[parts.length - 1] || ''}`;
+  }
+  return '•••.•••.•••';
+};
+
+const formatSecurityReviewStatus = (status?: string): string => {
+  const st = String(status || '').trim();
+  if (!st) return 'Under Review';
+  if (/^flagged$/i.test(st) || /^under review$/i.test(st)) return 'Under Review';
+  if (/^reviewed$/i.test(st)) return 'Reviewed';
+  if (/^dismissed$/i.test(st) || /^cleared$/i.test(st)) return 'Cleared';
+  if (/^disqualified$/i.test(st)) return 'Disqualified';
+  return st;
+};
 
 interface AdminPageProps {
   onExitAdmin: () => void;
@@ -288,6 +499,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [activeTab, setActiveTab] = useState<'contests' | 'users' | 'questions' | 'prize_timer' | 'deposits' | 'deposit_qr' | 'withdrawals' | 'payouts' | 'security' | 'support'>('contests');
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'info' } | null>(null);
   const [userSearchQuery, setUserSearchQuery] = useState<string>('');
+  const [debouncedUserSearchQuery, setDebouncedUserSearchQuery] = useState<string>('');
   const [userDatePreset, setUserDatePreset] = useState<'all' | 'today' | 'yesterday' | '7_days_ago' | '1_month_ago' | '6_months_ago' | '1_year_ago' | 'custom_time'>('all');
   const [isCustomDateModalOpen, setIsCustomDateModalOpen] = useState<boolean>(false);
   const [userStartDate, setUserStartDate] = useState<string>('');
@@ -295,8 +507,15 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [registeredUserPage, setRegisteredUserPage] = useState<number>(1);
 
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedUserSearchQuery(userSearchQuery);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [userSearchQuery]);
+
+  useEffect(() => {
     setRegisteredUserPage(1);
-  }, [userSearchQuery, userDatePreset, userStartDate, userEndDate]);
+  }, [debouncedUserSearchQuery, userDatePreset, userStartDate, userEndDate]);
 
   // Customer Support Dashboard State
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>(() => {
@@ -335,30 +554,41 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     };
     window.addEventListener('storage', syncTickets);
     window.addEventListener('quizkart_support_tickets_updated', syncTickets);
-    fetchSupportTicketsFromFirestore().then((remoteTickets) => {
-      if (remoteTickets && remoteTickets.length > 0) {
-        const valid = remoteTickets.filter(t => t && t.id && !isTicketDeleted(t.id));
-        setSupportTickets(prev => {
-          const raw = localStorage.getItem('quizkart_support_tickets');
-          const localList: SupportTicket[] = raw ? JSON.parse(raw) : prev;
-          const mergedMap = new Map<string, SupportTicket>();
-          localList.forEach(t => { if (t && t.id && !isTicketDeleted(t.id)) mergedMap.set(t.id, t); });
-          valid.forEach(t => {
-            if (t && t.id && !isTicketDeleted(t.id) && !mergedMap.has(t.id)) {
-              mergedMap.set(t.id, t);
-            }
-          });
-          const merged = Array.from(mergedMap.values());
-          localStorage.setItem('quizkart_support_tickets', JSON.stringify(merged));
-          return merged;
-        });
-      }
-    }).catch(() => {});
+
     return () => {
       window.removeEventListener('storage', syncTickets);
       window.removeEventListener('quizkart_support_tickets_updated', syncTickets);
     };
   }, []);
+
+  // Only attach real-time support_tickets listener when Support tab is active to save Firestore reads
+  useEffect(() => {
+    if (activeTab !== 'support') return;
+
+    const mergeRemoteTickets = (remoteTickets: SupportTicket[]) => {
+      if (!remoteTickets || remoteTickets.length === 0) return;
+      setSupportTickets(prev => {
+        let localList = prev;
+        try {
+          const raw = localStorage.getItem('quizkart_support_tickets');
+          if (raw) localList = JSON.parse(raw);
+        } catch {}
+        const merged = mergeSupportTicketsList(localList, remoteTickets, isTicketDeleted);
+        try {
+          localStorage.setItem('quizkart_support_tickets', JSON.stringify(merged));
+        } catch {}
+        return merged;
+      });
+    };
+
+    const unsubTickets = subscribeToSupportTicketsFromFirestore(mergeRemoteTickets, {
+      isAdmin: true
+    });
+
+    return () => {
+      unsubTickets();
+    };
+  }, [activeTab]);
 
   // Self-Deleted Users Permanent Ledger State
   const [deletedUsersList, setDeletedUsersList] = useState<UserProfile[]>(() => {
@@ -385,15 +615,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     typeof document !== 'undefined' ? document.visibilityState !== 'hidden' : true
   );
 
-  // Real-time Firebase Firestore global presence listener (tracks online users across all devices)
+  // Real-time Firebase Firestore global presence listener (active only when viewing Users tab to save Firestore reads)
   useEffect(() => {
+    if (activeTab !== 'users') return;
     const unsub = subscribeToUserPresenceFromFirestore((presenceMap) => {
       setFirebasePresenceMap(presenceMap);
     });
     return () => {
       unsub();
     };
-  }, []);
+  }, [activeTab]);
+
+  const lastPresenceSignatureRef = useRef<string>('');
 
   useEffect(() => {
     const syncPresence = () => {
@@ -413,7 +646,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         if (mutated) {
           localStorage.setItem('quizkart_active_sessions', JSON.stringify(parsed));
         }
-        setActiveSessionsMap({ ...parsed });
+        const nextSig = Object.keys(parsed)
+          .sort()
+          .map((k) => `${k}:${(parsed[k]?.email || '').toLowerCase()}`)
+          .join('|');
+        if (nextSig !== lastPresenceSignatureRef.current) {
+          lastPresenceSignatureRef.current = nextSig;
+          setActiveSessionsMap({ ...parsed });
+        }
       } catch {}
     };
 
@@ -449,9 +689,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     if (!uEmail) return false;
     const now = Date.now();
 
-    // 1. Check Global Real-Time Firebase Presence Listener (active within 70 seconds)
+    // 1. Check Global Real-Time Firebase Presence Listener (active within 180 seconds for throttled heartbeats)
     const globalPresence = firebasePresenceMap[uEmail];
-    if (globalPresence && globalPresence.isOnline && (now - globalPresence.lastSeen < 70000)) {
+    if (globalPresence && globalPresence.isOnline && (now - globalPresence.lastSeen < 180000)) {
       return true;
     }
 
@@ -663,13 +903,27 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     ? normalizedUser.uid
                     : (existing.uid || normalizedUser.uid || preservedId)));
 
+        const existingUpdatedMs = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+        const incomingUpdatedMs = normalizedUser.updatedAt ? new Date(normalizedUser.updatedAt).getTime() : 0;
+        const safeExistingUpdatedMs = Number.isFinite(existingUpdatedMs) ? existingUpdatedMs : 0;
+        const safeIncomingUpdatedMs = Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : 0;
+        const preferIncoming = safeIncomingUpdatedMs >= safeExistingUpdatedMs;
+        const primary = preferIncoming ? normalizedUser : existing;
+        const secondary = preferIncoming ? existing : normalizedUser;
+
         result[existingIdx] = {
-          ...existing,
-          ...normalizedUser,
+          ...secondary,
+          ...primary,
           id: preservedId,
           customUserId: validUsrId || existingUsrId || existing.customUserId || normalizedUser.customUserId,
           userNumber: preservedNum && preservedNum < 999999 ? preservedNum : undefined,
           uid: canonicalUid,
+          name: primary.name || secondary.name || 'USER',
+          email: primary.email || secondary.email || '',
+          mobile: primary.mobile || secondary.mobile || '',
+          countryCode: primary.countryCode || secondary.countryCode || '+91',
+          avatarUrl: primary.avatarUrl || secondary.avatarUrl || undefined,
+          updatedAt: primary.updatedAt || secondary.updatedAt,
           createdAt: earlierCreatedAt,
           registrationDate: normalizeRegistrationTimestamp(existing.registrationDate || normalizedUser.registrationDate || earlierCreatedAt)
         };
@@ -735,15 +989,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   >('checking');
   const [adminCloudAuthError, setAdminCloudAuthError] = useState<string | null>(null);
   const [isAuthorizingAdminGoogle, setIsAuthorizingAdminGoogle] = useState<boolean>(false);
+  const registeredUsersListRef = useRef<UserProfile[]>(registeredUsersList);
+  registeredUsersListRef.current = registeredUsersList;
   const hasCloudUsersSnapshotRef = useRef<boolean>(false);
   const hasCloudDepositsRef = useRef<boolean>(false);
   const hasCloudWithdrawalsRef = useRef<boolean>(false);
   const attemptedBackfillUidsRef = useRef<Set<string>>(new Set());
+  const lastSyncedCounterMinRef = useRef<number>(0);
 
   const ensureBackfillIdsAndCounter = async (cloudUsers: UserProfile[]) => {
     if (!cloudUsers || cloudUsers.length === 0) return;
 
-    // 1. Keep settings/user_counter at least as high as the highest existing sequential QK-USR-XXXX ID
+    // 1. Keep settings/user_counter at least as high as the highest existing sequential QK-USR-XXXX ID (once per new high-water mark)
     let maxExistingNum = 1000;
     cloudUsers.forEach((u) => {
       const n = extractNumericUserNumber(u);
@@ -751,7 +1008,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         maxExistingNum = n;
       }
     });
-    if (maxExistingNum >= 1001) {
+    if (maxExistingNum >= 1001 && maxExistingNum > lastSyncedCounterMinRef.current) {
+      lastSyncedCounterMinRef.current = maxExistingNum;
       syncUserCounterMinimum(maxExistingNum).catch(() => {});
     }
 
@@ -883,43 +1141,82 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setIsAuthorizingAdminGoogle(true);
     setAdminCloudAuthError(null);
     try {
-      const result = await signInAdminWithGoogle();
+      const alreadyVerified = isFirebaseVerifiedAdmin(getActiveAdminAuthContext().user);
+      const result = await signInAdminWithGoogle({
+        skipUsersFetch: alreadyVerified && hasCloudUsersSnapshotRef.current
+      });
       if (result.status === 'authorized') {
-        hasCloudUsersSnapshotRef.current = true;
         setAdminCloudAuthStatus('authorized');
         const persistenceInfo = getAuthPersistenceStatus();
-        setAdminCloudAuthError(persistenceInfo.warning || null);
+        setAdminCloudAuthError(result.errorMessage || persistenceInfo.warning || null);
         setIsUsersCloudAuthRequired(false);
-        const deduped = deduplicateRegisteredUsers(result.users || []);
-        setRegisteredUsersList(deduped);
-        safeSetLocalStorageJson('quizkart_registered_users', compactRegisteredUsersForLocalCache(deduped));
-        ensureBackfillIdsAndCounter(deduped).catch(() => {});
-        fetchDepositsWithStatusFromFirestore()
-          .then((depRes) => {
-            if (depRes && depRes.ok) {
-              applyAuthoritativeDepositsSnapshot(depRes.deposits || []);
-            }
-          })
-          .catch(() => {});
-        fetchWithdrawalsWithStatusFromFirestore()
-          .then((wthRes) => {
-            if (wthRes && wthRes.ok) {
-              applyAuthoritativeWithdrawalsSnapshot(wthRes.withdrawals || []);
-            }
-          })
-          .catch(() => {});
+
+        if (Array.isArray(result.users) && (result.users.length > 0 || registeredUsersListRef.current.length === 0)) {
+          hasCloudUsersSnapshotRef.current = true;
+          const deduped = deduplicateRegisteredUsers(result.users);
+          setRegisteredUsersList(deduped);
+          safeSetLocalStorageJson('quizkart_registered_users', compactRegisteredUsersForLocalCache(deduped));
+          ensureBackfillIdsAndCounter(deduped).catch(() => {});
+        }
+
+        if (!hasCloudDepositsRef.current && !(propDeposits !== undefined && typeof onUpdateDeposits === 'function')) {
+          fetchDepositsWithStatusFromFirestore()
+            .then((depRes) => {
+              if (depRes && depRes.ok) {
+                applyAuthoritativeDepositsSnapshot(depRes.deposits || []);
+              }
+            })
+            .catch(() => {});
+        }
+        if (!hasCloudWithdrawalsRef.current && !(propWithdrawals !== undefined && typeof onUpdateWithdrawals === 'function')) {
+          fetchWithdrawalsWithStatusFromFirestore()
+            .then((wthRes) => {
+              if (wthRes && wthRes.ok) {
+                applyAuthoritativeWithdrawalsSnapshot(wthRes.withdrawals || []);
+              }
+            })
+            .catch(() => {});
+        }
         setStatusMessage({
           text: persistenceInfo.warning
             ? `Admin Google Sync authorized (${result.user?.email || AUTHORIZED_ADMIN_EMAIL}). Note: ${persistenceInfo.warning}`
             : `Admin Google Sync authorized (${result.user?.email || AUTHORIZED_ADMIN_EMAIL}).`,
           type: persistenceInfo.warning ? 'info' : 'success'
         });
+      } else if (result.status === 'redirecting') {
+        setAdminCloudAuthStatus('checking');
+        setAdminCloudAuthError(null);
+        setIsUsersCloudAuthRequired(true);
+        setStatusMessage({
+          text: result.errorMessage || 'Redirecting to Google Sign-In...',
+          type: 'info'
+        });
       } else {
+        const activeAdminUser = getActiveAdminAuthContext().user;
+        const transientOrQuota = isQuotaOrTransientError({
+          code: result.errorCode,
+          message: result.errorMessage
+        });
+        if (isFirebaseVerifiedAdmin(activeAdminUser) && transientOrQuota) {
+          setAdminCloudAuthStatus('authorized');
+          setIsUsersCloudAuthRequired(false);
+          setAdminCloudAuthError(
+            result.errorMessage || 'Firestore sync paused temporarily due to quota limits. Showing saved user records.'
+          );
+          return;
+        }
         setAdminCloudAuthStatus(result.status);
         setAdminCloudAuthError(result.errorMessage || 'Google Admin authorization was not completed.');
         setIsUsersCloudAuthRequired(true);
       }
     } catch (err: any) {
+      const activeAdminUser = getActiveAdminAuthContext().user;
+      if (isFirebaseVerifiedAdmin(activeAdminUser) && isQuotaOrTransientError(err)) {
+        setAdminCloudAuthStatus('authorized');
+        setIsUsersCloudAuthRequired(false);
+        setAdminCloudAuthError(err?.message || 'Firestore sync paused temporarily due to quota limits. Showing saved user records.');
+        return;
+      }
       setAdminCloudAuthStatus('error');
       setAdminCloudAuthError(err?.message || 'Unexpected error during Admin Google authorization.');
       setIsUsersCloudAuthRequired(true);
@@ -928,40 +1225,87 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
+  const [isRetryingUsersSync, setIsRetryingUsersSync] = useState<boolean>(false);
+  const handleRetryUsersSync = async () => {
+    if (isRetryingUsersSync) return;
+    soundFx.playClick();
+    setIsRetryingUsersSync(true);
+    try {
+      const res = await fetchAllUsersWithStatusFromFirestore({ forceRefresh: true });
+      if (res.errorCode) {
+        setAdminCloudAuthError(res.errorMessage || 'Unable to sync registered users right now. Showing saved records.');
+        showToast(res.errorMessage || 'Cloud user sync still unavailable. Existing list preserved.', 'info');
+      } else {
+        hasCloudUsersSnapshotRef.current = true;
+        const deduped = deduplicateRegisteredUsers(res.users || []);
+        setRegisteredUsersList(deduped);
+        safeSetLocalStorageJson('quizkart_registered_users', compactRegisteredUsersForLocalCache(deduped));
+        setAdminCloudAuthError(getAuthPersistenceStatus().warning || null);
+        setAdminCloudAuthStatus('authorized');
+        setIsUsersCloudAuthRequired(false);
+        showToast(`Synced ${deduped.length} registered user(s) from Firestore.`);
+      }
+    } catch (err: any) {
+      setAdminCloudAuthError(err?.message || 'Unable to sync registered users. Showing saved records.');
+    } finally {
+      setIsRetryingUsersSync(false);
+    }
+  };
+
   useEffect(() => {
     let isMounted = true;
 
     // 1. Wait for Firebase Auth IndexedDB/Session persistence + redirect recovery BEFORE querying Firestore users
-    verifyAdminSessionAndLoadUsers()
+    // Pass skipUsersFetch so subscribeToAllUsersFromFirestore handles the initial snapshot without double-reading /users
+    verifyAdminSessionAndLoadUsers({ skipUsersFetch: true })
       .then((result) => {
         if (!isMounted) return;
         if (result.status === 'authorized') {
-          hasCloudUsersSnapshotRef.current = true;
           setAdminCloudAuthStatus('authorized');
           const persistenceInfo = getAuthPersistenceStatus();
-          setAdminCloudAuthError(persistenceInfo.warning || null);
+          setAdminCloudAuthError(result.errorMessage || persistenceInfo.warning || null);
           setIsUsersCloudAuthRequired(false);
-          const deduped = deduplicateRegisteredUsers(result.users || []);
-          setRegisteredUsersList(deduped);
-          safeSetLocalStorageJson('quizkart_registered_users', compactRegisteredUsersForLocalCache(deduped));
-          ensureBackfillIdsAndCounter(deduped).catch(() => {});
+          if (Array.isArray(result.users) && (result.users.length > 0 || registeredUsersListRef.current.length === 0)) {
+            hasCloudUsersSnapshotRef.current = true;
+            const deduped = deduplicateRegisteredUsers(result.users);
+            setRegisteredUsersList(deduped);
+            safeSetLocalStorageJson('quizkart_registered_users', compactRegisteredUsersForLocalCache(deduped));
+            ensureBackfillIdsAndCounter(deduped).catch(() => {});
+          }
         } else {
+          const activeAdminUser = getActiveAdminAuthContext().user;
+          if (
+            isFirebaseVerifiedAdmin(activeAdminUser) &&
+            isQuotaOrTransientError({ code: result.errorCode, message: result.errorMessage })
+          ) {
+            setAdminCloudAuthStatus('authorized');
+            setIsUsersCloudAuthRequired(false);
+            setAdminCloudAuthError(result.errorMessage || 'Firestore sync paused temporarily. Showing saved user records.');
+            return;
+          }
           setAdminCloudAuthStatus(result.status);
           setAdminCloudAuthError(result.errorMessage || null);
           setIsUsersCloudAuthRequired(true);
-          if (!hasCloudUsersSnapshotRef.current) {
+          if (!hasCloudUsersSnapshotRef.current && registeredUsersListRef.current.length === 0) {
             setRegisteredUsersList([]);
           }
         }
       })
       .catch((err: any) => {
         if (!isMounted) return;
+        const activeAdminUser = getActiveAdminAuthContext().user;
+        if (isFirebaseVerifiedAdmin(activeAdminUser)) {
+          setAdminCloudAuthStatus('authorized');
+          setIsUsersCloudAuthRequired(false);
+          setAdminCloudAuthError(err?.message || 'Temporary cloud sync notice. Authorized Admin session remains active.');
+          return;
+        }
         setAdminCloudAuthStatus('error');
         setAdminCloudAuthError(err?.message || 'Unable to verify Admin session with Firestore.');
         setIsUsersCloudAuthRequired(true);
       });
 
-    // 2. Real-time Firebase Firestore listener (auto-attaches strictly AFTER persistence + authStateReady)
+    // 2. Real-time Firebase Firestore listener (auto-attaches strictly AFTER persistence + authStateReady on isolated adminAuth)
     const unsubscribeUsers = subscribeToAllUsersFromFirestore(
       (cloudUsers) => {
         if (!isMounted) return;
@@ -976,14 +1320,30 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       },
       (err) => {
         if (!isMounted) return;
+        const activeAdminUser = getActiveAdminAuthContext().user;
+        const isQuotaOrTransient = isQuotaOrTransientError({
+          code: err.code,
+          message: err.message
+        });
+
+        if (isFirebaseVerifiedAdmin(activeAdminUser) && (isQuotaOrTransient || err.code !== 'permission-denied')) {
+          setAdminCloudAuthStatus('authorized');
+          setIsUsersCloudAuthRequired(false);
+          setAdminCloudAuthError(
+            err.message || 'Live cloud user sync temporarily paused due to database capacity limits. Showing cached user records.'
+          );
+          return;
+        }
+
         if (err.code === 'permission-denied') {
-          const currEmail = auth.currentUser?.email;
+          const currUser = activeAdminUser || auth.currentUser;
+          const currEmail = currUser?.email;
           if (currEmail && currEmail.trim().toLowerCase() !== AUTHORIZED_ADMIN_EMAIL) {
             setAdminCloudAuthStatus('unauthorized_account');
             setAdminCloudAuthError(
               `Signed in as ${currEmail}. Only ${AUTHORIZED_ADMIN_EMAIL} is authorized to view the central Registered Users list.`
             );
-          } else if (currEmail && auth.currentUser && !auth.currentUser.emailVerified) {
+          } else if (currEmail && currUser && !currUser.emailVerified) {
             setAdminCloudAuthStatus('unverified_email');
             setAdminCloudAuthError(`Email ${currEmail} must be verified to sync central users.`);
           } else {
@@ -993,7 +1353,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             }
           }
           setIsUsersCloudAuthRequired(true);
-          if (!hasCloudUsersSnapshotRef.current) {
+          if (!hasCloudUsersSnapshotRef.current && registeredUsersListRef.current.length === 0) {
             setRegisteredUsersList([]);
           }
         } else {
@@ -1386,13 +1746,37 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [qExplanation, setQExplanation] = useState<string>('');
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [isSavingQuestion, setIsSavingQuestion] = useState<boolean>(false);
+  const [qTextEn, setQTextEn] = useState<string>('');
+  const [qOptionAEn, setQOptionAEn] = useState<string>('');
+  const [qOptionBEn, setQOptionBEn] = useState<string>('');
+  const [qOptionCEn, setQOptionCEn] = useState<string>('');
+  const [qOptionDEn, setQOptionDEn] = useState<string>('');
+  const [qExplanationEn, setQExplanationEn] = useState<string>('');
+  const [qTextHi, setQTextHi] = useState<string>('');
+  const [qOptionAHi, setQOptionAHi] = useState<string>('');
+  const [qOptionBHi, setQOptionBHi] = useState<string>('');
+  const [qOptionCHi, setQOptionCHi] = useState<string>('');
+  const [qOptionDHi, setQOptionDHi] = useState<string>('');
+  const [qExplanationHi, setQExplanationHi] = useState<string>('');
+  const [qTranslationStatus, setQTranslationStatus] = useState<'idle' | 'translating' | 'complete' | 'failed'>('idle');
+  const [qTranslationError, setQTranslationError] = useState<string | null>(null);
+  const [showBilingualPreview, setShowBilingualPreview] = useState<boolean>(false);
+  const [isTranslatingMissingLibrary, setIsTranslatingMissingLibrary] = useState<boolean>(false);
   const [questionSearch, setQuestionSearch] = useState<string>('');
+  const [debouncedQuestionSearch, setDebouncedQuestionSearch] = useState<string>('');
   const [questionCategoryFilter, setQuestionCategoryFilter] = useState<string>('all');
   const [questionDifficultyFilter, setQuestionDifficultyFilter] = useState<string>('all');
   const [questionPage, setQuestionPage] = useState<number>(1);
   const QUESTION_PAGE_SIZE = 10;
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<number[]>([]);
   const [expandedQuestionIds, setExpandedQuestionIds] = useState<number[]>([]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuestionSearch(questionSearch);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [questionSearch]);
 
   // 10-Question Block Masked User ID State
   const [unmaskedBlockIds, setUnmaskedBlockIds] = useState<number[]>([]);
@@ -1487,6 +1871,192 @@ RULES:
     return Object.keys(errors).length === 0;
   };
 
+  const resetBilingualFormState = () => {
+    setQTextEn('');
+    setQOptionAEn('');
+    setQOptionBEn('');
+    setQOptionCEn('');
+    setQOptionDEn('');
+    setQExplanationEn('');
+    setQTextHi('');
+    setQOptionAHi('');
+    setQOptionBHi('');
+    setQOptionCHi('');
+    setQOptionDHi('');
+    setQExplanationHi('');
+    setQTranslationStatus('idle');
+    setQTranslationError(null);
+    setShowBilingualPreview(false);
+  };
+
+  const buildBilingualFieldsFromForm = async (
+    baseStem: string,
+    baseOptions: [string, string, string, string],
+    baseExplanation: string,
+    shouldAutoTranslate: boolean
+  ): Promise<Partial<Question>> => {
+    const detectedLang = detectTextLanguage(`${baseStem} ${baseOptions.join(' ')}`);
+    const hasEnManual = Boolean(
+      qTextEn.trim() &&
+      qOptionAEn.trim() &&
+      qOptionBEn.trim() &&
+      qOptionCEn.trim() &&
+      qOptionDEn.trim()
+    );
+    const hasHiManual = Boolean(
+      qTextHi.trim() &&
+      qOptionAHi.trim() &&
+      qOptionBHi.trim() &&
+      qOptionCHi.trim() &&
+      qOptionDHi.trim()
+    );
+
+    const draft: Question = normalizeQuestionBilingualFields({
+      id: editingId || 0,
+      stem: baseStem,
+      question: baseStem,
+      options: baseOptions,
+      correctIndex: qCorrectIdx,
+      category: (qCategory || 'General Knowledge') as QuestionCategory,
+      difficulty: (qDifficulty || 'Medium') as Question['difficulty'],
+      explanation: baseExplanation,
+      sourceLanguage: detectedLang,
+      questionEn: hasEnManual ? qTextEn.trim() : (detectedLang === 'en' ? baseStem : undefined),
+      optionsEn: hasEnManual
+        ? [qOptionAEn.trim(), qOptionBEn.trim(), qOptionCEn.trim(), qOptionDEn.trim()]
+        : (detectedLang === 'en' ? baseOptions : undefined),
+      explanationEn: qExplanationEn.trim() || (detectedLang === 'en' ? baseExplanation : undefined),
+      questionHi: hasHiManual ? qTextHi.trim() : (detectedLang === 'hi' ? baseStem : undefined),
+      optionsHi: hasHiManual
+        ? [qOptionAHi.trim(), qOptionBHi.trim(), qOptionCHi.trim(), qOptionDHi.trim()]
+        : (detectedLang === 'hi' ? baseOptions : undefined),
+      explanationHi: qExplanationHi.trim() || (detectedLang === 'hi' ? baseExplanation : undefined)
+    });
+
+    if (shouldAutoTranslate && !hasCompleteBilingualTranslation(draft)) {
+      const txRes = await requestQuestionTranslationFromServer({
+        question: baseStem,
+        options: baseOptions,
+        explanation: baseExplanation,
+        sourceLanguage: detectedLang,
+        correctIndex: qCorrectIdx
+      });
+      if (txRes.ok && txRes.translated) {
+        const merged = applyTranslatedPayloadToQuestion(draft, txRes.translated);
+        setQTranslationStatus('complete');
+        setQTranslationError(null);
+        return {
+          sourceLanguage: merged.sourceLanguage,
+          questionEn: merged.questionEn,
+          optionsEn: merged.optionsEn,
+          explanationEn: merged.explanationEn,
+          questionHi: merged.questionHi,
+          optionsHi: merged.optionsHi,
+          explanationHi: merged.explanationHi,
+          translationStatus: 'complete',
+          translatedAt: merged.translatedAt
+        };
+      }
+      setQTranslationStatus('failed');
+      setQTranslationError(txRes.errorMessage || 'Translation unavailable');
+      return {
+        sourceLanguage: draft.sourceLanguage,
+        questionEn: draft.questionEn,
+        optionsEn: draft.optionsEn,
+        explanationEn: draft.explanationEn,
+        questionHi: draft.questionHi,
+        optionsHi: draft.optionsHi,
+        explanationHi: draft.explanationHi,
+        translationStatus: 'failed',
+        translationError: txRes.errorMessage || 'Translation service unavailable'
+      };
+    }
+
+    return {
+      sourceLanguage: draft.sourceLanguage,
+      questionEn: draft.questionEn,
+      optionsEn: draft.optionsEn,
+      explanationEn: draft.explanationEn,
+      questionHi: draft.questionHi,
+      optionsHi: draft.optionsHi,
+      explanationHi: draft.explanationHi,
+      translationStatus: hasCompleteBilingualTranslation(draft) ? 'complete' : 'pending'
+    };
+  };
+
+  const handleAutoTranslateSingleQuestion = async () => {
+    if (!qText.trim() || !qOptionA.trim() || !qOptionB.trim() || !qOptionC.trim() || !qOptionD.trim()) {
+      showToast('Enter question stem and all 4 options first to auto-translate.', 'info');
+      soundFx.playWrong();
+      return;
+    }
+    const baseOptions: [string, string, string, string] = [
+      qOptionA.trim(),
+      qOptionB.trim(),
+      qOptionC.trim(),
+      qOptionD.trim()
+    ];
+    const sourceLang = detectTextLanguage(`${qText} ${baseOptions.join(' ')}`);
+    setQTranslationStatus('translating');
+    setQTranslationError(null);
+
+    const res = await requestQuestionTranslationFromServer({
+      question: qText.trim(),
+      options: baseOptions,
+      explanation: qExplanation.trim(),
+      sourceLanguage: sourceLang,
+      correctIndex: qCorrectIdx
+    });
+
+    if (!res.ok || !res.translated) {
+      setQTranslationStatus('failed');
+      setQTranslationError(res.errorMessage || 'Translation unavailable.');
+      soundFx.playWrong();
+      showToast(res.errorMessage || 'Auto-translation failed. You can fill translation fields manually.', 'info');
+      return;
+    }
+
+    const translated = res.translated;
+    if (sourceLang === 'hi') {
+      setQTextHi(translated.questionHi || qText.trim());
+      setQOptionAHi(translated.optionsHi?.[0] || baseOptions[0]);
+      setQOptionBHi(translated.optionsHi?.[1] || baseOptions[1]);
+      setQOptionCHi(translated.optionsHi?.[2] || baseOptions[2]);
+      setQOptionDHi(translated.optionsHi?.[3] || baseOptions[3]);
+      setQExplanationHi(translated.explanationHi || qExplanation.trim());
+
+      setQTextEn(translated.questionEn);
+      setQOptionAEn(translated.optionsEn[0]);
+      setQOptionBEn(translated.optionsEn[1]);
+      setQOptionCEn(translated.optionsEn[2]);
+      setQOptionDEn(translated.optionsEn[3]);
+      setQExplanationEn(translated.explanationEn || qExplanation.trim());
+    } else {
+      setQTextEn(translated.questionEn || qText.trim());
+      setQOptionAEn(translated.optionsEn?.[0] || baseOptions[0]);
+      setQOptionBEn(translated.optionsEn?.[1] || baseOptions[1]);
+      setQOptionCEn(translated.optionsEn?.[2] || baseOptions[2]);
+      setQOptionDEn(translated.optionsEn?.[3] || baseOptions[3]);
+      setQExplanationEn(translated.explanationEn || qExplanation.trim());
+
+      setQTextHi(translated.questionHi);
+      setQOptionAHi(translated.optionsHi[0]);
+      setQOptionBHi(translated.optionsHi[1]);
+      setQOptionCHi(translated.optionsHi[2]);
+      setQOptionDHi(translated.optionsHi[3]);
+      setQExplanationHi(translated.explanationHi || qExplanation.trim());
+    }
+
+    setQTranslationStatus('complete');
+    setShowBilingualPreview(true);
+    soundFx.playSuccess();
+    showToast(
+      sourceLang === 'hi'
+        ? 'Hindi question auto-translated into English!'
+        : 'English question auto-translated into Hindi!'
+    );
+  };
+
   const handleSaveQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSavingQuestion) return;
@@ -1506,6 +2076,12 @@ RULES:
     ];
     const correctLetter = (['A', 'B', 'C', 'D'][qCorrectIdx] as 'A' | 'B' | 'C' | 'D') || 'A';
     const correctText = options[qCorrectIdx];
+    const bilingualFields = await buildBilingualFieldsFromForm(
+      qText.trim(),
+      options,
+      qExplanation.trim(),
+      true
+    );
 
     try {
       if (editingId !== null) {
@@ -1532,6 +2108,7 @@ RULES:
               category: qCategory as QuestionCategory,
               difficulty: qDifficulty as 'Easy' | 'Medium' | 'Hard' | 'Expert',
               explanation: qExplanation.trim(),
+              ...bilingualFields,
               updatedAt: new Date().toISOString()
             };
           }
@@ -1546,7 +2123,11 @@ RULES:
           saveQuestionToFirestore(editedQ).catch(e => console.warn('Firestore question update error:', e));
         }
 
-        showToast(`Question #${editingId} successfully updated!`);
+        showToast(
+          bilingualFields.translationStatus === 'failed'
+            ? `Question #${editingId} updated (auto-translation warning: ${bilingualFields.translationError || 'unavailable'}).`
+            : `Question #${editingId} successfully updated with bilingual support!`
+        );
         soundFx.playSuccess();
         setEditingId(null);
       } else {
@@ -1575,6 +2156,7 @@ RULES:
           category: qCategory as QuestionCategory,
           difficulty: qDifficulty as 'Easy' | 'Medium' | 'Hard' | 'Expert',
           explanation: qExplanation.trim(),
+          ...bilingualFields,
           assignedUserId: targetUserId,
           isCustom: true,
           createdAt: new Date().toISOString(),
@@ -1587,7 +2169,11 @@ RULES:
 
         saveQuestionToFirestore(newQ).catch(e => console.warn('Firestore question save error:', e));
 
-        showToast(`Question #${newId} saved successfully!`);
+        showToast(
+          bilingualFields.translationStatus === 'failed'
+            ? `Question #${newId} saved (auto-translation unavailable; edit to retry).`
+            : `Question #${newId} saved with Hindi & English translations!`
+        );
         soundFx.playSuccess();
       }
 
@@ -1602,6 +2188,7 @@ RULES:
       setQDifficulty('');
       setQExplanation('');
       setFormErrors({});
+      resetBilingualFormState();
     } catch (err: any) {
       console.error('Failed to save question:', err);
       showToast(`Storage failure: ${err?.message || 'Unable to persist question.'}`, 'info');
@@ -1612,13 +2199,29 @@ RULES:
   };
 
   const handleEditQuestion = (q: Question) => {
+    const norm = normalizeQuestionBilingualFields(q);
     setBuilderMode('form');
     setEditingId(Number(q.id));
-    setQText(q.stem || q.question || '');
-    setQOptionA(q.options?.[0] || '');
-    setQOptionB(q.options?.[1] || '');
-    setQOptionC(q.options?.[2] || '');
-    setQOptionD(q.options?.[3] || '');
+    setQText(norm.stem || norm.question || '');
+    setQOptionA(norm.options?.[0] || '');
+    setQOptionB(norm.options?.[1] || '');
+    setQOptionC(norm.options?.[2] || '');
+    setQOptionD(norm.options?.[3] || '');
+    setQTextEn(norm.questionEn || '');
+    setQOptionAEn(norm.optionsEn?.[0] || '');
+    setQOptionBEn(norm.optionsEn?.[1] || '');
+    setQOptionCEn(norm.optionsEn?.[2] || '');
+    setQOptionDEn(norm.optionsEn?.[3] || '');
+    setQExplanationEn(norm.explanationEn || '');
+    setQTextHi(norm.questionHi || '');
+    setQOptionAHi(norm.optionsHi?.[0] || '');
+    setQOptionBHi(norm.optionsHi?.[1] || '');
+    setQOptionCHi(norm.optionsHi?.[2] || '');
+    setQOptionDHi(norm.optionsHi?.[3] || '');
+    setQExplanationHi(norm.explanationHi || '');
+    setQTranslationStatus(hasCompleteBilingualTranslation(norm) ? 'complete' : (norm.translationStatus === 'failed' ? 'failed' : 'idle'));
+    setQTranslationError(norm.translationError || null);
+    setShowBilingualPreview(hasCompleteBilingualTranslation(norm));
 
     // Determine correct index
     let idx = 0;
@@ -1645,7 +2248,7 @@ RULES:
       setQDifficulty('Medium');
     }
 
-    setQExplanation(q.explanation || '');
+    setQExplanation(norm.explanation || '');
     setFormErrors({});
     
     // Smooth scroll to manual form
@@ -1671,8 +2274,111 @@ RULES:
     setQDifficulty('');
     setQExplanation('');
     setFormErrors({});
+    resetBilingualFormState();
     if (cancelledId !== null) {
       showToast(`Editing cancelled. Question #${cancelledId} remains unchanged.`, 'info');
+    }
+  };
+
+  const translateQuestionArrayBilingual = async (sourceQuestions: Question[]): Promise<{ questions: Question[]; translatedCount: number; failedCount: number; error?: string }> => {
+    const normalized = sourceQuestions.map((q) => normalizeQuestionBilingualFields(q));
+    const missing = normalized.filter((q) => !hasCompleteBilingualTranslation(q));
+    if (missing.length === 0) {
+      return { questions: normalized, translatedCount: 0, failedCount: 0 };
+    }
+    const translatedById = new Map<string, Question>();
+    let translatedCount = 0;
+    let failedCount = 0;
+    let lastError: string | undefined;
+
+    for (let offset = 0; offset < missing.length; offset += 20) {
+      const chunk = missing.slice(offset, offset + 20);
+      const batchRes = await requestBatchQuestionTranslationFromServer(
+        chunk.map((q) => {
+          const srcLang = q.sourceLanguage || detectTextLanguage(`${q.stem || q.question} ${(q.options || []).join(' ')}`);
+          return {
+            id: q.id,
+            question: q.stem || q.question,
+            options: q.options as [string, string, string, string],
+            explanation: q.explanation,
+            sourceLanguage: srcLang,
+            correctIndex: q.correctIndex
+          };
+        })
+      );
+
+      if (!batchRes.ok) {
+        lastError = batchRes.errorMessage;
+        chunk.forEach((q) => {
+          failedCount += 1;
+          translatedById.set(String(q.id), {
+            ...q,
+            translationStatus: 'failed',
+            translationError: batchRes.errorMessage || 'Translation unavailable'
+          });
+        });
+        continue;
+      }
+
+      const resultMap = new Map(batchRes.results.map((r) => [String(r.id), r]));
+      chunk.forEach((q) => {
+        const resItem = resultMap.get(String(q.id));
+        if (resItem && resItem.ok && resItem.translated) {
+          translatedCount += 1;
+          translatedById.set(String(q.id), applyTranslatedPayloadToQuestion(q, resItem.translated));
+        } else {
+          failedCount += 1;
+          if (resItem?.errorMessage) lastError = resItem.errorMessage;
+          translatedById.set(String(q.id), {
+            ...q,
+            translationStatus: 'failed',
+            translationError: resItem?.errorMessage || 'Translation failed'
+          });
+        }
+      });
+    }
+
+    return {
+      questions: normalized.map((q) => translatedById.get(String(q.id)) || q),
+      translatedCount,
+      failedCount,
+      error: lastError
+    };
+  };
+
+  const handleTranslateMissingLibrary = async () => {
+    if (isTranslatingMissingLibrary) return;
+    const pool = (questions || []).filter((q) => q && q.id != null);
+    const missing = pool.map(normalizeQuestionBilingualFields).filter((q) => !hasCompleteBilingualTranslation(q));
+    if (missing.length === 0) {
+      showToast('All questions in the Question Library already have complete English & Hindi translations!');
+      return;
+    }
+
+    setIsTranslatingMissingLibrary(true);
+    soundFx.playClick();
+    try {
+      const { questions: updatedPool, translatedCount, failedCount, error } = await translateQuestionArrayBilingual(pool);
+      onUpdateQuestions(updatedPool);
+      await questionPoolManager.saveAllQuestions(updatedPool);
+
+      const missingIdSet = new Set(missing.map((q) => Number(q.id)));
+      const changedQuestions = updatedPool.filter((q) => missingIdSet.has(Number(q.id)) && hasCompleteBilingualTranslation(q));
+      if (changedQuestions.length > 0) {
+        await Promise.allSettled(changedQuestions.map((q) => saveQuestionToFirestore(q)));
+      }
+
+      if (translatedCount > 0 && failedCount === 0) {
+        soundFx.playSuccess();
+        showToast(`Translated ${translatedCount} question(s) into Hindi/English successfully!`);
+      } else if (translatedCount > 0) {
+        showToast(`Translated ${translatedCount} question(s); ${failedCount} failed (${error || 'retry shortly'}).`, 'info');
+      } else {
+        soundFx.playWrong();
+        showToast(error || 'Translation service unavailable. Existing questions remain unchanged.', 'info');
+      }
+    } finally {
+      setIsTranslatingMissingLibrary(false);
     }
   };
 
@@ -1773,7 +2479,7 @@ RULES:
     // 4. Question Randomization & Exact Index Mapping: For each block, draws from base pool to create randomized question sequences
     // 5. STRICT SYNC RULE: The exact sequence of 10 questions generated inside a specific User ID's block in the Admin Panel
     //    MUST be the EXACT 10 questions presented in that user's live test session.
-    const baseFormatted: Question[] = validQuestions.map((v, i) => ({
+    const baseRaw: Question[] = validQuestions.map((v, i) => ({
       id: i + 1,
       stem: v.stem,
       question: v.stem || v.question,
@@ -1787,7 +2493,10 @@ RULES:
       isCustom: true
     }));
 
-    const { allBlockQuestions, distinctUsers, totalBlocks } = createInitialUserBlocksFromPool({
+    // Auto-translate newly imported questions once before block cloning to avoid N+M redundant AI & Firestore operations
+    const { questions: baseFormatted, translatedCount, failedCount } = await translateQuestionArrayBilingual(baseRaw);
+
+    const { allBlockQuestions, totalBlocks } = createInitialUserBlocksFromPool({
       baseQuestions: baseFormatted,
       registeredUsers: registeredUsersList,
       existingQuestions: validPool,
@@ -1800,13 +2509,14 @@ RULES:
     onUpdateQuestions(finalPool);
     await questionPoolManager.saveAllQuestions(finalPool);
 
-    // Guarantee Firestore permanence for all validated block questions
-    try {
-      Promise.allSettled(finalPool.map(q => saveQuestionToFirestore(q))).catch(e => console.warn('Batch Firestore write notice:', e));
-    } catch {}
-
     soundFx.playCelebration();
-    showToast(`Created ${totalBlocks} blocks (${allBlockQuestions.length} questions) in Unassigned state awaiting user Join/Re-join!`);
+    const bilingualSuffix =
+      translatedCount > 0 && failedCount === 0
+        ? ` Bilingual EN/HI ready!`
+        : failedCount > 0
+        ? ` (${failedCount} translation pending)`
+        : '';
+    showToast(`Created ${totalBlocks} blocks (${allBlockQuestions.length} questions) in Unassigned state.${bilingualSuffix}`);
     setBulkInputText('');
     setBulkParsedResults([]);
     setBulkJsonError(null);
@@ -1877,7 +2587,7 @@ RULES:
     const deletedSet = questionPoolManager.getDeletedQuestionIds();
     const validPool = (questions || []).filter(q => q && q.id != null && !deletedSet.has(Number(q.id)));
 
-    const baseFormatted: Question[] = validQuestions.map((v, i) => ({
+    const baseRaw: Question[] = validQuestions.map((v, i) => ({
       id: i + 1,
       stem: v.stem,
       question: v.stem || v.question,
@@ -1891,7 +2601,9 @@ RULES:
       isCustom: true
     }));
 
-    const { allBlockQuestions, distinctUsers, totalBlocks } = createInitialUserBlocksFromPool({
+    const { questions: baseFormatted } = await translateQuestionArrayBilingual(baseRaw);
+
+    const { allBlockQuestions, totalBlocks } = createInitialUserBlocksFromPool({
       baseQuestions: baseFormatted,
       registeredUsers: registeredUsersList,
       existingQuestions: mode === 'replace' ? [] : validPool,
@@ -2044,6 +2756,7 @@ RULES:
   // TAB 3: DEPOSITS & VERIFICATION STATE
   // -------------------------------------------------------------
   const processingDepositIdsRef = useRef<Set<string>>(new Set());
+  const [processingDepositIds, setProcessingDepositIds] = useState<Set<string>>(new Set());
 
   const [deposits, setDeposits] = useState<DepositRequest[]>(() => {
     const raw = (propDeposits && propDeposits.length > 0) ? propDeposits : (() => {
@@ -2145,6 +2858,9 @@ RULES:
 
   useEffect(() => {
     if (!propDeposits) return;
+    if (propDeposits.length > 0) {
+      hasCloudDepositsRef.current = true;
+    }
     const deletedDeposits = getDeletedDepositIds();
     setDeposits((prev) => {
       const prevById = new Map<string, DepositRequest>();
@@ -2186,18 +2902,15 @@ RULES:
     });
   }, [propDeposits]);
 
-  // Authoritative real-time Firestore synchronization for Admin Ledger
+  // Authoritative real-time Firestore synchronization for Admin Ledger (skip duplicate listener when App.tsx feeds deposits)
   useEffect(() => {
+    const parentManagesDeposits = propDeposits !== undefined && typeof onUpdateDeposits === 'function';
+    if (parentManagesDeposits) {
+      return;
+    }
+
     let isActive = true;
     let unsubscribe: (() => void) | undefined;
-
-    fetchDepositsWithStatusFromFirestore()
-      .then((res) => {
-        if (isActive && res && res.ok) {
-          applyAuthoritativeDepositsSnapshot(res.deposits || []);
-        }
-      })
-      .catch(() => {});
 
     try {
       unsubscribe = subscribeToDepositsFromFirestore((cloudList) => {
@@ -2211,18 +2924,26 @@ RULES:
       isActive = false;
       if (unsubscribe) unsubscribe();
     };
-  }, []);
+  }, [propDeposits !== undefined, typeof onUpdateDeposits === 'function']);
 
   const [selectedScreenshotModal, setSelectedScreenshotModal] = useState<string | null>(null);
   const [depositFilter, setDepositFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'cancelled'>('all');
   const [depositSearch, setDepositSearch] = useState<string>('');
+  const [debouncedDepositSearch, setDebouncedDepositSearch] = useState<string>('');
   const [depositDateFilter, setDepositDateFilter] = useState<string>('');
   const [selectedDepositIds, setSelectedDepositIds] = useState<string[]>([]);
   const [depositPage, setDepositPage] = useState<number>(1);
 
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedDepositSearch(depositSearch);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [depositSearch]);
+
+  useEffect(() => {
     setDepositPage(1);
-  }, [depositFilter, depositSearch, depositDateFilter]);
+  }, [depositFilter, debouncedDepositSearch, depositDateFilter]);
 
   const saveDeposits = (newDeposits: DepositRequest[]) => {
     latestDepositsRef.current = newDeposits;
@@ -2325,51 +3046,80 @@ RULES:
     }
   };
 
+  const setDepositProcessingLock = (keys: string[], locked: boolean) => {
+    keys.filter(Boolean).forEach((k) => {
+      if (locked) {
+        processingDepositIdsRef.current.add(k);
+      } else {
+        processingDepositIdsRef.current.delete(k);
+      }
+    });
+    setProcessingDepositIds((prev) => {
+      const next = new Set(prev);
+      keys.filter(Boolean).forEach((k) => {
+        if (locked) next.add(k);
+        else next.delete(k);
+      });
+      return next;
+    });
+  };
+
   const handleCancelDeposit = async (id: string) => {
+    const authCheck = verifyAdminActionAuthorization();
+    if (!authCheck.authorized) {
+      soundFx.playWrong();
+      showToast(authCheck.error || `Admin authorization required (${AUTHORIZED_ADMIN_EMAIL}).`, 'info');
+      return;
+    }
+
     const normTargetId = formatDepositId(id);
     const lockKey = id || normTargetId;
     if (processingDepositIdsRef.current.has(lockKey) || processingDepositIdsRef.current.has(normTargetId)) return;
 
-    const dep = (deposits || []).find(d => d && (d.id === id || formatDepositId(d.id) === normTargetId));
+    const currentList = latestDepositsRef.current || deposits || [];
+    const dep = currentList.find(d => d && (d.id === id || formatDepositId(d.id) === normTargetId || d.firestoreDocId === id));
     if (!dep) return;
     if (dep.status !== 'pending') {
       showToast(`Deposit #${normTargetId} is already ${dep.status}.`, 'info');
       return;
     }
 
-    processingDepositIdsRef.current.add(lockKey);
-    processingDepositIdsRef.current.add(normTargetId);
+    const lockKeys = [lockKey, dep.id, normTargetId];
+    setDepositProcessingLock(lockKeys, true);
     const nowIso = new Date().toISOString();
     const targetEmail = (dep.userEmail || dep.email || '').trim().toLowerCase();
 
-    const updated = (deposits || []).map(d =>
-      d && (d.id === id || d.id === dep.id) ? { ...d, status: 'cancelled' as const, updatedAt: nowIso } : d
-    );
-    saveDeposits(updated);
-
     try {
+      const adminCtx = getActiveAdminAuthContext();
+      if (adminCtx.user?.getIdToken) {
+        await adminCtx.user.getIdToken(false).catch(() => '');
+      }
       const txRes = await processDepositApprovalTransaction(dep.id || id, 'cancelled', {
         ownerUid: dep.ownerUid || dep.userId,
         userEmail: targetEmail,
-        firestoreDocId: dep.firestoreDocId
+        firestoreDocId: dep.firestoreDocId,
+        adminActorEmail: authCheck.actorEmail
       });
 
       if (!txRes.success) {
-        const reverted = (deposits || []).map(d =>
-          d && (d.id === id || d.id === dep.id) ? { ...d, status: dep.status } : d
-        );
-        saveDeposits(reverted);
         soundFx.playWrong();
         showToast(txRes.error || `Failed to cancel deposit #${normTargetId} in Firestore.`, 'info');
         return;
       }
 
       const finalStatus = (txRes.resolvedStatus || 'cancelled') as DepositRequest['status'];
-      const confirmed = (deposits || []).map(d =>
-        d && (d.id === id || d.id === dep.id) ? { ...d, status: finalStatus, updatedAt: nowIso } : d
+      const patch: Partial<DepositRequest> = {
+        status: finalStatus,
+        cancelledAt: nowIso,
+        adminActionBy: authCheck.actorEmail,
+        adminActionAt: nowIso,
+        updatedAt: nowIso
+      };
+      const confirmed = (latestDepositsRef.current || []).map(d =>
+        d && (d.id === id || d.id === dep.id || formatDepositId(d.id) === normTargetId) ? { ...d, ...patch } : d
       );
       saveDeposits(confirmed);
-      syncUserDepositPermanentLogs(targetEmail, id, normTargetId, dep, { status: finalStatus, updatedAt: nowIso });
+      syncUserDepositPermanentLogs(targetEmail, id, normTargetId, dep, patch);
 
       try {
         localStorage.removeItem('quizkart_active_pending_deposit_id');
@@ -2382,8 +3132,7 @@ RULES:
       soundFx.playWrong();
       showToast(`Deposit #${normTargetId} marked as ${finalStatus === 'cancelled' ? 'Cancelled' : finalStatus}.`, 'info');
     } finally {
-      processingDepositIdsRef.current.delete(lockKey);
-      processingDepositIdsRef.current.delete(normTargetId);
+      setDepositProcessingLock(lockKeys, false);
     }
   };
 
@@ -2391,43 +3140,143 @@ RULES:
     handleCancelDeposit(id);
   };
 
-  const handleBulkDeleteDeposits = () => {
-    if (selectedDepositIds.length === 0) return;
-    const count = selectedDepositIds.length;
-    const toCancelSet = new Set(selectedDepositIds);
-    const updated = (deposits || []).map(d => d && toCancelSet.has(d.id) && d.status === 'pending' ? { ...d, status: 'cancelled' as const } : d);
-    saveDeposits(updated);
-
-    selectedDepositIds.forEach(id => {
-      const dep = (deposits || []).find(d => d && d.id === id);
-      if (dep && dep.status === 'pending') {
-        processDepositApprovalTransaction(dep.id || id, 'cancelled', {
-          ownerUid: dep.ownerUid || dep.userId,
-          userEmail: (dep.userEmail || dep.email || '').trim().toLowerCase(),
-          firestoreDocId: dep.firestoreDocId
-        }).catch(() => {});
-      }
-    });
-
-    try {
-      localStorage.removeItem('quizkart_active_pending_deposit_id');
-    } catch {}
-
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('quizkart_deposit_status_changed', { detail: { status: 'cancelled' } }));
+  const handleBulkDeleteDeposits = async () => {
+    const authCheck = verifyAdminActionAuthorization();
+    if (!authCheck.authorized) {
+      soundFx.playWrong();
+      showToast(authCheck.error || `Admin authorization required (${AUTHORIZED_ADMIN_EMAIL}).`, 'info');
+      return;
     }
 
-    setSelectedDepositIds([]);
-    soundFx.playClick();
-    showToast(`Marked ${count} deposit record${count > 1 ? 's' : ''} as Cancelled.`);
+    if (selectedDepositIds.length === 0) return;
+
+    const currentList = latestDepositsRef.current || deposits || [];
+    const selectedSet = new Set(selectedDepositIds);
+    const pendingTargets = currentList.filter(
+      (d) =>
+        d &&
+        selectedSet.has(d.id) &&
+        d.status === 'pending' &&
+        !processingDepositIdsRef.current.has(d.id) &&
+        !processingDepositIdsRef.current.has(formatDepositId(d.id))
+    );
+
+    if (pendingTargets.length === 0) {
+      setSelectedDepositIds([]);
+      showToast('No pending deposits eligible for bulk cancellation.', 'info');
+      return;
+    }
+
+    const allLockKeys = pendingTargets.flatMap((d) => [d.id, formatDepositId(d.id)]);
+    setDepositProcessingLock(allLockKeys, true);
+
+    try {
+      const adminCtx = getActiveAdminAuthContext();
+      if (adminCtx.user?.getIdToken) {
+        await adminCtx.user.getIdToken(false).catch(() => '');
+      }
+      const results = await Promise.allSettled(
+        pendingTargets.map(async (dep) => {
+          const normId = formatDepositId(dep.id);
+          const targetEmail = (dep.userEmail || dep.email || '').trim().toLowerCase();
+          const txRes = await processDepositApprovalTransaction(dep.id, 'cancelled', {
+            ownerUid: dep.ownerUid || dep.userId,
+            userEmail: targetEmail,
+            firestoreDocId: dep.firestoreDocId,
+            adminActorEmail: authCheck.actorEmail
+          });
+          return { dep, normId, targetEmail, txRes };
+        })
+      );
+
+      const nowIso = new Date().toISOString();
+      const succeededByKey = new Map<string, DepositRequest['status']>();
+      const failedNormIds: string[] = [];
+      let firstErrorDetail: string | undefined;
+
+      results.forEach((settled, idx) => {
+        const dep = pendingTargets[idx];
+        const normId = formatDepositId(dep.id);
+        if (settled.status === 'fulfilled' && settled.value.txRes.success) {
+          const finalStatus = (settled.value.txRes.resolvedStatus || 'cancelled') as DepositRequest['status'];
+          succeededByKey.set(dep.id, finalStatus);
+          succeededByKey.set(normId, finalStatus);
+          syncUserDepositPermanentLogs(settled.value.targetEmail, dep.id, normId, dep, {
+            status: finalStatus,
+            cancelledAt: nowIso,
+            adminActionAt: nowIso,
+            updatedAt: nowIso
+          });
+        } else {
+          failedNormIds.push(normId);
+          if (!firstErrorDetail) {
+            firstErrorDetail =
+              settled.status === 'fulfilled'
+                ? settled.value.txRes.error
+                : (settled.reason as Error)?.message;
+          }
+        }
+      });
+
+      if (succeededByKey.size > 0) {
+        const updatedList = (latestDepositsRef.current || []).map((d) => {
+          if (!d || !d.id) return d;
+          const resolved = succeededByKey.get(d.id) || succeededByKey.get(formatDepositId(d.id));
+          return resolved
+            ? { ...d, status: resolved, cancelledAt: nowIso, adminActionAt: nowIso, updatedAt: nowIso }
+            : d;
+        });
+        saveDeposits(updatedList);
+
+        try {
+          localStorage.removeItem('quizkart_active_pending_deposit_id');
+        } catch {}
+
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('quizkart_deposit_status_changed', { detail: { status: 'cancelled' } }));
+        }
+      }
+
+      const succeededCount = pendingTargets.length - failedNormIds.length;
+      setSelectedDepositIds((prev) =>
+        prev.filter((selId) => !succeededByKey.has(selId) && !succeededByKey.has(formatDepositId(selId)))
+      );
+
+      if (failedNormIds.length > 0 && succeededCount === 0) {
+        soundFx.playWrong();
+        showToast(
+          firstErrorDetail || `Failed to cancel ${failedNormIds.length} deposit record${failedNormIds.length > 1 ? 's' : ''} in Firestore.`,
+          'info'
+        );
+      } else if (failedNormIds.length > 0) {
+        soundFx.playWrong();
+        showToast(
+          `Cancelled ${succeededCount} deposit${succeededCount > 1 ? 's' : ''}; ${failedNormIds.length} failed (${failedNormIds.join(', ')})${firstErrorDetail ? `: ${firstErrorDetail}` : ''}`,
+          'info'
+        );
+      } else {
+        soundFx.playClick();
+        showToast(`Marked ${succeededCount} deposit record${succeededCount > 1 ? 's' : ''} as Cancelled.`);
+      }
+    } finally {
+      setDepositProcessingLock(allLockKeys, false);
+    }
   };
 
   const handleApproveDeposit = async (id: string) => {
+    const authCheck = verifyAdminActionAuthorization();
+    if (!authCheck.authorized) {
+      soundFx.playWrong();
+      showToast(authCheck.error || `Admin authorization required (${AUTHORIZED_ADMIN_EMAIL}).`, 'info');
+      return;
+    }
+
     const normTargetId = formatDepositId(id);
     const lockKey = id || normTargetId;
     if (processingDepositIdsRef.current.has(lockKey) || processingDepositIdsRef.current.has(normTargetId)) return;
 
-    const dep = (deposits || []).find(d => d && (d.id === id || formatDepositId(d.id) === normTargetId));
+    const currentList = latestDepositsRef.current || deposits || [];
+    const dep = currentList.find(d => d && (d.id === id || formatDepositId(d.id) === normTargetId || d.firestoreDocId === id));
     if (!dep) return;
 
     if (dep.status === 'approved') {
@@ -2440,31 +3289,25 @@ RULES:
       return;
     }
 
-    processingDepositIdsRef.current.add(lockKey);
-    processingDepositIdsRef.current.add(normTargetId);
+    const lockKeys = [lockKey, dep.id, normTargetId];
+    setDepositProcessingLock(lockKeys, true);
     const nowIso = new Date().toISOString();
     const targetEmail = (dep.userEmail || dep.email || '').trim().toLowerCase();
 
-    // Optimistic UI status update ONLY; wallet credit caches update strictly after Firestore confirms
-    const updated = (deposits || []).map(d =>
-      d && (d.id === id || d.id === dep.id) ? { ...d, status: 'approved' as const, updatedAt: nowIso } : d
-    );
-    saveDeposits(updated);
-
     try {
+      const adminCtx = getActiveAdminAuthContext();
+      if (adminCtx.user?.getIdToken) {
+        await adminCtx.user.getIdToken(false).catch(() => '');
+      }
       const txRes = await processDepositApprovalTransaction(dep.id || id, 'approved', {
         ownerUid: dep.ownerUid || dep.userId,
         userEmail: targetEmail,
         amount: Number(dep.amount) || 0,
-        firestoreDocId: dep.firestoreDocId
+        firestoreDocId: dep.firestoreDocId,
+        adminActorEmail: authCheck.actorEmail
       });
 
       if (!txRes.success) {
-        // Revert optimistic UI status cleanly if Firestore transaction failed
-        const reverted = (deposits || []).map(d =>
-          d && (d.id === id || d.id === dep.id) ? { ...d, status: dep.status } : d
-        );
-        saveDeposits(reverted);
         soundFx.playWrong();
         showToast(txRes.error || `Failed to approve deposit #${normTargetId} in Firestore. Please retry.`, 'info');
         return;
@@ -2479,14 +3322,17 @@ RULES:
           ? {
               walletCredited: true,
               walletCreditedAmount: Number(dep.walletCreditedAmount ?? creditedAmt),
-              creditedAt: dep.creditedAt || nowIso
+              creditedAt: dep.creditedAt || nowIso,
+              approvedAt: nowIso,
+              adminActionBy: authCheck.actorEmail,
+              adminActionAt: nowIso
             }
           : {}),
         updatedAt: nowIso
       };
 
-      const confirmedList = (deposits || []).map(d =>
-        d && (d.id === id || d.id === dep.id) ? { ...d, ...patch } : d
+      const confirmedList = (latestDepositsRef.current || []).map(d =>
+        d && (d.id === id || d.id === dep.id || formatDepositId(d.id) === normTargetId) ? { ...d, ...patch } : d
       );
       saveDeposits(confirmedList);
       syncUserDepositPermanentLogs(resolvedEmail, id, normTargetId, dep, patch);
@@ -2521,17 +3367,24 @@ RULES:
       soundFx.playSuccess();
       showToast(`Deposit #${normTargetId} approved! ₹${creditedAmt} credited to ${dep.userName}'s wallet.`);
     } finally {
-      processingDepositIdsRef.current.delete(lockKey);
-      processingDepositIdsRef.current.delete(normTargetId);
+      setDepositProcessingLock(lockKeys, false);
     }
   };
 
   const handleRejectDeposit = async (id: string) => {
+    const authCheck = verifyAdminActionAuthorization();
+    if (!authCheck.authorized) {
+      soundFx.playWrong();
+      showToast(authCheck.error || `Admin authorization required (${AUTHORIZED_ADMIN_EMAIL}).`, 'info');
+      return;
+    }
+
     const normTargetId = formatDepositId(id);
     const lockKey = id || normTargetId;
     if (processingDepositIdsRef.current.has(lockKey) || processingDepositIdsRef.current.has(normTargetId)) return;
 
-    const dep = (deposits || []).find(d => d && (d.id === id || formatDepositId(d.id) === normTargetId));
+    const currentList = latestDepositsRef.current || deposits || [];
+    const dep = currentList.find(d => d && (d.id === id || formatDepositId(d.id) === normTargetId || d.firestoreDocId === id));
     if (!dep) return;
     if (dep.status !== 'pending') {
       soundFx.playWrong();
@@ -2539,39 +3392,42 @@ RULES:
       return;
     }
 
-    processingDepositIdsRef.current.add(lockKey);
-    processingDepositIdsRef.current.add(normTargetId);
+    const lockKeys = [lockKey, dep.id, normTargetId];
+    setDepositProcessingLock(lockKeys, true);
     const nowIso = new Date().toISOString();
     const targetEmail = (dep.userEmail || dep.email || '').trim().toLowerCase();
 
-    const updated = (deposits || []).map(d =>
-      d && (d.id === id || d.id === dep.id) ? { ...d, status: 'rejected' as const, updatedAt: nowIso } : d
-    );
-    saveDeposits(updated);
-
     try {
+      const adminCtx = getActiveAdminAuthContext();
+      if (adminCtx.user?.getIdToken) {
+        await adminCtx.user.getIdToken(false).catch(() => '');
+      }
       const txRes = await processDepositApprovalTransaction(dep.id || id, 'rejected', {
         ownerUid: dep.ownerUid || dep.userId,
         userEmail: targetEmail,
-        firestoreDocId: dep.firestoreDocId
+        firestoreDocId: dep.firestoreDocId,
+        adminActorEmail: authCheck.actorEmail
       });
 
       if (!txRes.success) {
-        const reverted = (deposits || []).map(d =>
-          d && (d.id === id || d.id === dep.id) ? { ...d, status: dep.status } : d
-        );
-        saveDeposits(reverted);
         soundFx.playWrong();
         showToast(txRes.error || `Failed to reject deposit #${normTargetId} in Firestore.`, 'info');
         return;
       }
 
       const finalStatus = (txRes.resolvedStatus || 'rejected') as DepositRequest['status'];
-      const confirmed = (deposits || []).map(d =>
-        d && (d.id === id || d.id === dep.id) ? { ...d, status: finalStatus, updatedAt: nowIso } : d
+      const patch: Partial<DepositRequest> = {
+        status: finalStatus,
+        rejectedAt: nowIso,
+        adminActionBy: authCheck.actorEmail,
+        adminActionAt: nowIso,
+        updatedAt: nowIso
+      };
+      const confirmed = (latestDepositsRef.current || []).map(d =>
+        d && (d.id === id || d.id === dep.id || formatDepositId(d.id) === normTargetId) ? { ...d, ...patch } : d
       );
       saveDeposits(confirmed);
-      syncUserDepositPermanentLogs(targetEmail, id, normTargetId, dep, { status: finalStatus, updatedAt: nowIso });
+      syncUserDepositPermanentLogs(targetEmail, id, normTargetId, dep, patch);
 
       try {
         localStorage.removeItem('quizkart_active_pending_deposit_id');
@@ -2584,8 +3440,7 @@ RULES:
       soundFx.playWrong();
       showToast(`Deposit #${normTargetId} ${finalStatus === 'rejected' ? 'rejected' : finalStatus}.`, 'info');
     } finally {
-      processingDepositIdsRef.current.delete(lockKey);
-      processingDepositIdsRef.current.delete(normTargetId);
+      setDepositProcessingLock(lockKeys, false);
     }
   };
 
@@ -2769,30 +3624,62 @@ RULES:
   }, [propWithdrawals]);
 
   useEffect(() => {
+    const parentManagesWithdrawals = propWithdrawals !== undefined && typeof onUpdateWithdrawals === 'function';
+    if (parentManagesWithdrawals) {
+      hasCloudWithdrawalsRef.current = true;
+      return;
+    }
     let isActive = true;
-    let unsubWithdrawals: (() => void) | undefined;
-
     fetchWithdrawalsWithStatusFromFirestore()
       .then((res) => {
-        if (isActive && res && res.ok) {
-          applyAuthoritativeWithdrawalsSnapshot(res.withdrawals || []);
+        if (isActive && res && res.ok && Array.isArray(res.withdrawals) && res.withdrawals.length > 0) {
+          applyAuthoritativeWithdrawalsSnapshot(res.withdrawals);
         }
       })
       .catch(() => {});
 
-    try {
-      unsubWithdrawals = subscribeToWithdrawalsFromFirestore((cloudList) => {
-        if (isActive && cloudList) {
-          applyAuthoritativeWithdrawalsSnapshot(cloudList);
-        }
-      });
-    } catch {}
-
     return () => {
       isActive = false;
-      if (unsubWithdrawals) unsubWithdrawals();
     };
-  }, []);
+  }, [propWithdrawals !== undefined, typeof onUpdateWithdrawals === 'function']);
+
+  const verifyAdminActionAuthorization = (): { authorized: boolean; actorEmail: string; error?: string } => {
+    const adminCtx = getActiveAdminAuthContext();
+    const ctxEmail = (adminCtx.user?.email || '').trim().toLowerCase();
+    if (adminCtx.user && !isFirebaseVerifiedAdmin(adminCtx.user)) {
+      return {
+        authorized: false,
+        actorEmail: ctxEmail,
+        error: `Unauthorized account (${ctxEmail || 'unknown'}). Only ${AUTHORIZED_ADMIN_EMAIL} is authorized to process withdrawals.`
+      };
+    }
+    if (adminCloudAuthStatus === 'unauthorized_account' || adminCloudAuthStatus === 'unverified_email') {
+      return {
+        authorized: false,
+        actorEmail: ctxEmail,
+        error: adminCloudAuthError || `Admin authorization required (${AUTHORIZED_ADMIN_EMAIL}).`
+      };
+    }
+    const adminVerified = isFirebaseVerifiedAdmin(adminCtx.user) || isFirebaseVerifiedAdmin(auth.currentUser);
+    let hasLocalAdminSession = false;
+    try {
+      hasLocalAdminSession =
+        localStorage.getItem('quizkart_admin_authenticated') === 'true' ||
+        sessionStorage.getItem('quizkart_admin_authenticated') === 'true';
+    } catch {}
+
+    if (!adminVerified && !hasLocalAdminSession) {
+      return {
+        authorized: false,
+        actorEmail: (auth.currentUser?.email || '').trim().toLowerCase(),
+        error: `Admin authorization required. Please sign in as ${AUTHORIZED_ADMIN_EMAIL}.`
+      };
+    }
+    return {
+      authorized: true,
+      actorEmail: ctxEmail === AUTHORIZED_ADMIN_EMAIL ? ctxEmail : AUTHORIZED_ADMIN_EMAIL
+    };
+  };
 
   const saveWithdrawals = (newWithdrawals: WithdrawalRequest[]) => {
     latestWithdrawalsRef.current = newWithdrawals;
@@ -2834,18 +3721,36 @@ RULES:
     if (targetEmail) syncPermLog(`quizkart_user_withdrawals_permanent_${targetEmail}`);
   };
 
-  const handleApproveWithdrawal = async (id: string) => {
+  const handleApproveWithdrawal = async (id: string): Promise<boolean> => {
+    const authCheck = verifyAdminActionAuthorization();
+    if (!authCheck.authorized) {
+      soundFx.playWrong();
+      showToast(authCheck.error || `Admin authorization required (${AUTHORIZED_ADMIN_EMAIL}).`, 'info');
+      return false;
+    }
+
     const normTargetId = formatWithdrawalId(id);
     const lockKey = id || normTargetId;
-    if (processingWithdrawalIdsRef.current.has(lockKey) || processingWithdrawalIdsRef.current.has(normTargetId)) return;
-    const wth = (withdrawalsList || []).find(w => w && (w.id === id || formatWithdrawalId(w.id) === normTargetId));
-    if (!wth) return;
+    if (processingWithdrawalIdsRef.current.has(lockKey) || processingWithdrawalIdsRef.current.has(normTargetId)) {
+      return false;
+    }
 
-    // Strict Idempotency Guard: prevent duplicate approval or altering already completed withdrawals
-    if (wth.status === 'approved' || wth.status === 'rejected' || wth.status === 'cancelled') {
+    const currentList = latestWithdrawalsRef.current || [];
+    const wth = currentList.find((w) =>
+      w && (w.id === id || formatWithdrawalId(w.id) === normTargetId || w.firestoreDocId === id)
+    );
+    if (!wth) {
       soundFx.playWrong();
-      showToast(`Withdrawal #${normTargetId} is already ${wth.status}.`, 'info');
-      return;
+      showToast(`Withdrawal #${normTargetId} could not be found.`, 'info');
+      return false;
+    }
+
+    const currentStatus = String(wth.status || 'pending').trim().toLowerCase();
+    // Strict Idempotency Guard: prevent duplicate approval or altering already resolved/completed withdrawals
+    if (currentStatus !== 'pending') {
+      soundFx.playWrong();
+      showToast(`Withdrawal #${normTargetId} is already ${currentStatus}.`, 'info');
+      return false;
     }
 
     processingWithdrawalIdsRef.current.add(lockKey);
@@ -2854,37 +3759,61 @@ RULES:
     const nowIso = new Date().toISOString();
     const targetEmail = (wth.userEmail || wth.email || '').trim().toLowerCase();
 
-    // Optimistic UI update while authoritative Firestore transaction executes
-    const updated = (withdrawalsList || []).map(w =>
-      w && (w.id === id || w.id === wth.id) ? { ...w, status: 'approved' as const, updatedAt: nowIso } : w
-    );
-    saveWithdrawals(updated);
-
     try {
-      const txRes = await processWithdrawalStatusTransaction(wth.id || id, 'approved', {
-        ownerUid: wth.ownerUid || wth.userId,
-        userEmail: targetEmail,
-        amount: wth.amount,
-        firestoreDocId: wth.firestoreDocId
-      });
+      const adminCtx = getActiveAdminAuthContext();
+      if (adminCtx.user?.getIdToken) {
+        await adminCtx.user.getIdToken(false).catch(() => '');
+      }
+      const txRes = await processWithdrawalStatusTransaction(
+        wth.id || id,
+        'approved',
+        {
+          ownerUid: wth.ownerUid || wth.userId,
+          userEmail: targetEmail,
+          amount: wth.amount,
+          firestoreDocId: wth.firestoreDocId
+        },
+        {
+          isAdminSessionVerified: authCheck.authorized,
+          adminActorEmail: authCheck.actorEmail
+        }
+      );
 
       if (!txRes.success) {
-        // Revert optimistic update cleanly if Firestore update failed
-        const reverted = (withdrawalsList || []).map(w =>
-          w && (w.id === id || w.id === wth.id) ? { ...w, status: wth.status } : w
+        // Keep authoritative pending status intact if Firestore transaction failed
+        const reverted = (latestWithdrawalsRef.current || []).map((w) =>
+          w && (w.id === id || w.id === wth.id || formatWithdrawalId(w.id) === normTargetId)
+            ? { ...w, status: wth.status }
+            : w
         );
         saveWithdrawals(reverted);
         soundFx.playWrong();
         showToast(txRes.error || `Failed to approve withdrawal #${normTargetId} in Firestore. Please retry.`, 'info');
-        return;
+        return false;
       }
 
       const finalStatus = (txRes.resolvedStatus || 'approved') as WithdrawalRequest['status'];
-      const syncedList = (withdrawalsList || []).map(w =>
-        w && (w.id === id || w.id === wth.id) ? { ...w, status: finalStatus, updatedAt: nowIso } : w
+      const finalPayoutStatus = (txRes.payoutStatus || (finalStatus === 'approved' ? 'completed' : undefined)) as WithdrawalRequest['payoutStatus'];
+      const actionAtIso = txRes.adminActionAt || nowIso;
+      const actor = txRes.adminActionBy || authCheck.actorEmail;
+
+      const patch: Partial<WithdrawalRequest> = {
+        status: finalStatus,
+        payoutStatus: finalPayoutStatus,
+        adminActionBy: actor,
+        adminActionAt: actionAtIso,
+        approvedAt: finalStatus === 'approved' ? actionAtIso : wth.approvedAt,
+        completedAt: finalStatus === 'approved' ? actionAtIso : wth.completedAt,
+        updatedAt: actionAtIso
+      };
+
+      const syncedList = (latestWithdrawalsRef.current || []).map((w) =>
+        w && (w.id === id || w.id === wth.id || formatWithdrawalId(w.id) === normTargetId)
+          ? { ...w, ...patch }
+          : w
       );
       saveWithdrawals(syncedList);
-      syncUserWithdrawalPermanentLogs(targetEmail, id, normTargetId, wth, { status: finalStatus, updatedAt: nowIso });
+      syncUserWithdrawalPermanentLogs(targetEmail, id, normTargetId, wth, patch);
 
       if (txRes.alreadyResolved) {
         soundFx.playWrong();
@@ -2892,7 +3821,7 @@ RULES:
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('quizkart_withdrawal_status_changed', { detail: { id: normTargetId, status: finalStatus } }));
         }
-        return;
+        return false;
       }
 
       // Lift user pending screen lock
@@ -2904,29 +3833,48 @@ RULES:
       } catch {}
 
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('quizkart_withdrawal_status_changed', { detail: { id: normTargetId, status: 'approved' } }));
+        window.dispatchEvent(new CustomEvent('quizkart_withdrawal_status_changed', { detail: { id: normTargetId, status: finalStatus } }));
       }
 
       soundFx.playSuccess();
-      showToast(`Withdrawal #${normTargetId} approved! Payout of ₹${wth.amount} marked as transferred.`);
+      showToast(`Withdrawal #${normTargetId} approved (SUCCESS • ₹${wth.amount}).`);
+      return true;
     } finally {
       processingWithdrawalIdsRef.current.delete(lockKey);
       processingWithdrawalIdsRef.current.delete(normTargetId);
     }
   };
 
-  const handleRejectWithdrawal = async (id: string, reason: 'rejected' | 'cancelled' = 'rejected') => {
+  const handleRejectWithdrawal = async (id: string, reason: 'rejected' | 'cancelled' = 'rejected'): Promise<boolean> => {
+    const authCheck = verifyAdminActionAuthorization();
+    if (!authCheck.authorized) {
+      soundFx.playWrong();
+      showToast(authCheck.error || `Admin authorization required (${AUTHORIZED_ADMIN_EMAIL}).`, 'info');
+      return false;
+    }
+
     const normTargetId = formatWithdrawalId(id);
     const lockKey = id || normTargetId;
-    if (processingWithdrawalIdsRef.current.has(lockKey) || processingWithdrawalIdsRef.current.has(normTargetId)) return;
-    const wth = (withdrawalsList || []).find(w => w && (w.id === id || formatWithdrawalId(w.id) === normTargetId));
-    if (!wth) return;
+    if (processingWithdrawalIdsRef.current.has(lockKey) || processingWithdrawalIdsRef.current.has(normTargetId)) {
+      return false;
+    }
 
-    // Strict Idempotency Guard: prevent duplicate rejection/cancellation refunds or altering terminal status
-    if (wth.status === 'rejected' || wth.status === 'cancelled' || wth.status === 'approved' || wth.walletRefunded) {
+    const currentList = latestWithdrawalsRef.current || [];
+    const wth = currentList.find((w) =>
+      w && (w.id === id || formatWithdrawalId(w.id) === normTargetId || w.firestoreDocId === id)
+    );
+    if (!wth) {
       soundFx.playWrong();
-      showToast(`Withdrawal #${normTargetId} is already ${wth.status}.`, 'info');
-      return;
+      showToast(`Withdrawal #${normTargetId} could not be found.`, 'info');
+      return false;
+    }
+
+    const currentStatus = String(wth.status || 'pending').trim().toLowerCase();
+    // Strict Idempotency Guard: prevent duplicate rejection/cancellation refunds or altering terminal/approved status
+    if (currentStatus !== 'pending' || wth.walletRefunded) {
+      soundFx.playWrong();
+      showToast(`Withdrawal #${normTargetId} is already ${currentStatus}.`, 'info');
+      return false;
     }
 
     processingWithdrawalIdsRef.current.add(lockKey);
@@ -2936,51 +3884,62 @@ RULES:
     const targetEmail = (wth.userEmail || wth.email || '').trim().toLowerCase();
     const refundAmt = wth.walletDeducted !== false ? (Number(wth.walletDeductedAmount ?? wth.amount) || 0) : 0;
 
-    // Optimistic UI status update (balance cache updates ONLY after Firestore confirms!)
-    const updated = (withdrawalsList || []).map(w =>
-      w && (w.id === id || w.id === wth.id)
-        ? { ...w, status: reason, updatedAt: nowIso }
-        : w
-    );
-    saveWithdrawals(updated);
-
     try {
+      const adminCtx = getActiveAdminAuthContext();
+      if (adminCtx.user?.getIdToken) {
+        await adminCtx.user.getIdToken(false).catch(() => '');
+      }
       // Authoritative atomic Firestore transaction (updates status + refunds matching user wallet exactly once)
-      const txRes = await processWithdrawalStatusTransaction(wth.id || id, reason, {
-        ownerUid: wth.ownerUid || wth.userId,
-        userEmail: targetEmail,
-        amount: refundAmt,
-        firestoreDocId: wth.firestoreDocId
-      });
+      const txRes = await processWithdrawalStatusTransaction(
+        wth.id || id,
+        reason,
+        {
+          ownerUid: wth.ownerUid || wth.userId,
+          userEmail: targetEmail,
+          amount: refundAmt,
+          firestoreDocId: wth.firestoreDocId
+        },
+        {
+          isAdminSessionVerified: authCheck.authorized,
+          adminActorEmail: authCheck.actorEmail
+        }
+      );
 
       if (!txRes.success) {
-        // Revert optimistic status cleanly if Firestore transaction failed
-        const reverted = (withdrawalsList || []).map(w =>
-          w && (w.id === id || w.id === wth.id) ? { ...w, status: wth.status } : w
+        // Keep authoritative pending status intact if Firestore transaction failed
+        const reverted = (latestWithdrawalsRef.current || []).map((w) =>
+          w && (w.id === id || w.id === wth.id || formatWithdrawalId(w.id) === normTargetId)
+            ? { ...w, status: wth.status }
+            : w
         );
         saveWithdrawals(reverted);
         soundFx.playWrong();
         showToast(txRes.error || `Failed to ${reason} withdrawal #${normTargetId} in Firestore. Please retry.`, 'info');
-        return;
+        return false;
       }
 
       const finalStatus = (txRes.resolvedStatus || reason) as WithdrawalRequest['status'];
-      const confirmedList = (withdrawalsList || []).map(w =>
-        w && (w.id === id || w.id === wth.id)
-          ? {
-              ...w,
-              status: finalStatus,
-              walletRefunded: txRes.refunded || finalStatus === 'rejected' || finalStatus === 'cancelled' ? true : w.walletRefunded,
-              updatedAt: nowIso
-            }
+      const finalPayoutStatus = (txRes.payoutStatus || 'refunded') as WithdrawalRequest['payoutStatus'];
+      const actionAtIso = txRes.adminActionAt || nowIso;
+      const actor = txRes.adminActionBy || authCheck.actorEmail;
+
+      const patch: Partial<WithdrawalRequest> = {
+        status: finalStatus,
+        payoutStatus: finalPayoutStatus,
+        walletRefunded: txRes.refunded || finalStatus === 'rejected' || finalStatus === 'cancelled' ? true : wth.walletRefunded,
+        adminActionBy: actor,
+        adminActionAt: actionAtIso,
+        ...(finalStatus === 'cancelled' ? { cancelledAt: actionAtIso } : { rejectedAt: actionAtIso }),
+        updatedAt: actionAtIso
+      };
+
+      const confirmedList = (latestWithdrawalsRef.current || []).map((w) =>
+        w && (w.id === id || w.id === wth.id || formatWithdrawalId(w.id) === normTargetId)
+          ? { ...w, ...patch }
           : w
       );
       saveWithdrawals(confirmedList);
-      syncUserWithdrawalPermanentLogs(targetEmail, id, normTargetId, wth, {
-        status: finalStatus,
-        walletRefunded: finalStatus === 'rejected' || finalStatus === 'cancelled',
-        updatedAt: nowIso
-      });
+      syncUserWithdrawalPermanentLogs(targetEmail, id, normTargetId, wth, patch);
 
       if (txRes.alreadyResolved) {
         soundFx.playWrong();
@@ -2988,12 +3947,12 @@ RULES:
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('quizkart_withdrawal_status_changed', { detail: { id: normTargetId, status: finalStatus } }));
         }
-        return;
+        return false;
       }
 
       // Sync single refund into local user profile / registered users caches ONLY when Firestore refunded once
       if (txRes.refunded && targetEmail) {
-        const syncedIso = new Date().toISOString();
+        const syncedIso = actionAtIso;
         let targetProfile = userProfile;
         try {
           const savedProfileStr = localStorage.getItem('quizkart_user_profile');
@@ -3048,6 +4007,7 @@ RULES:
 
       soundFx.playWrong();
       showToast(`Withdrawal #${normTargetId} ${reason === 'cancelled' ? 'cancelled' : 'rejected'} and ₹${wth.amount} refunded to wallet.`, 'info');
+      return true;
     } finally {
       processingWithdrawalIdsRef.current.delete(lockKey);
       processingWithdrawalIdsRef.current.delete(normTargetId);
@@ -3274,109 +4234,197 @@ RULES:
   // -------------------------------------------------------------
   // TAB 5: SECURITY & ANTI-CHEAT VIOLATION LOGS
   // -------------------------------------------------------------
+  const SECURITY_PAGE_SIZE = 10;
   const [securityLogsList, setSecurityLogsList] = useState<SecurityViolationLog[]>(() => {
     try {
       const saved = localStorage.getItem('quizkart_security_logs');
       if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        const cleaned = filterRealSecurityLogs(JSON.parse(saved));
+        localStorage.setItem('quizkart_security_logs', JSON.stringify(cleaned));
+        return cleaned;
       }
     } catch {}
-    return DEFAULT_SECURITY_LOGS;
+    return [];
   });
   const [securityFilter, setSecurityFilter] = useState<'all' | 'critical' | 'high' | 'warning'>('all');
   const [securitySearch, setSecuritySearch] = useState<string>('');
+  const [securityPage, setSecurityPage] = useState<number>(1);
+  const [isLoadingSecurityLogs, setIsLoadingSecurityLogs] = useState<boolean>(false);
+  const [securitySyncNotice, setSecuritySyncNotice] = useState<string | null>(null);
+  const hasFetchedSecurityFirestoreRef = useRef<boolean>(false);
+
+  const [reviewingIncidentId, setReviewingIncidentId] = useState<string | null>(null);
+  const [pendingReviewAction, setPendingReviewAction] = useState<
+    'confirm_disqualification' | 'clear_violation' | null
+  >(null);
+  const [reviewNoteInput, setReviewNoteInput] = useState<string>('');
+  const [isSavingReviewDecision, setIsSavingReviewDecision] = useState<boolean>(false);
+  const [showMaskedIpInReview, setShowMaskedIpInReview] = useState<boolean>(false);
 
   const saveSecurityLogs = (newLogs: SecurityViolationLog[]) => {
-    setSecurityLogsList(newLogs);
+    const cleaned = filterRealSecurityLogs(newLogs);
+    setSecurityLogsList(cleaned);
     try {
-      localStorage.setItem('quizkart_security_logs', JSON.stringify(newLogs));
+      localStorage.setItem('quizkart_security_logs', JSON.stringify(cleaned));
     } catch {}
   };
 
-  const handleSimulateSecurityBreach = () => {
-    const violationTemplates = [
-      {
-        type: 'DevTools Inspect Shortcut (F12) Trapped',
-        severity: 'Critical (Disqualified)' as const,
-        device: 'Desktop Windows 11 • Chromium Keyboard Trap'
-      },
-      {
-        type: 'Tab switch / Minimized window detected',
-        severity: 'Critical (Disqualified)' as const,
-        device: 'Desktop Mac OS • Multi-Monitor Blur'
-      },
-      {
-        type: 'Screenshot Key (PrintScreen) Blocked',
-        severity: 'High (Forced Termination)' as const,
-        device: 'Laptop Keyboard • OS Clipboard Intercept'
-      },
-      {
-        type: 'Canvas OCR Tampering Attempt',
-        severity: 'Critical (Disqualified)' as const,
-        device: 'Mobile Android • Overlay Detection Engine'
+  const syncSecurityIncidentsFromFirestore = async (force = false) => {
+    if (!force && hasFetchedSecurityFirestoreRef.current) return;
+    const adminCtx = getActiveAdminAuthContext();
+    if (!isFirebaseVerifiedAdmin(adminCtx.user)) {
+      setSecuritySyncNotice(null);
+      return;
+    }
+    setIsLoadingSecurityLogs(true);
+    setSecuritySyncNotice(null);
+    try {
+      const res = await fetchSecurityBreachedAttemptsFromFirestore();
+      if (res.ok) {
+        hasFetchedSecurityFirestoreRef.current = true;
+        setSecurityLogsList((prev) => {
+          const merged = mergeSecurityAuditLogs(res.incidents || [], prev);
+          try {
+            localStorage.setItem('quizkart_security_logs', JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+      } else if (res.error) {
+        setSecuritySyncNotice(res.error);
       }
-    ];
-
-    const pick = violationTemplates[Math.floor(Math.random() * violationTemplates.length)];
-    const names = ['Siddharth Rao', 'Pooja Bhatt', 'Manish Agrawal', 'Alok Verma', 'Divya Sen'];
-    const randomName = names[Math.floor(Math.random() * names.length)];
-    const cities = ['Hyderabad', 'Indore', 'Bhopal', 'Ahmedabad', 'Jaipur'];
-    const randomCity = cities[Math.floor(Math.random() * cities.length)];
-
-    const newLog: SecurityViolationLog = {
-      id: `SEC-${Math.floor(1000 + Math.random() * 9000)}`,
-      userName: randomName,
-      city: randomCity,
-      phone: '+91 98' + Math.floor(10000000 + Math.random() * 90000000),
-      timestamp: getCurrentFormattedTimestamp(),
-      violationType: pick.type,
-      severity: pick.severity,
-      actionTaken: 'Immediate Auto-Submit with 0 Points & Integrity Flagged',
-      deviceInfo: pick.device,
-      status: 'Flagged'
-    };
-
-    const updated = [newLog, ...securityLogsList];
-    saveSecurityLogs(updated);
-    soundFx.playWrong();
-    showToast(`🚨 Security Incident Simulated: ${newLog.id} logged for ${randomName}!`);
-  };
-
-  const handleClearSecurityLogs = () => {
-    if (confirm('Clear all security violation logs?')) {
-      saveSecurityLogs([]);
-      soundFx.playClick();
-      showToast('All security violation logs have been cleared.');
+    } finally {
+      setIsLoadingSecurityLogs(false);
     }
   };
 
-  const handleToggleLogReviewStatus = (id: string) => {
-    const updated = securityLogsList.map(log => {
-      if (log.id === id) {
-        const nextStatus = log.status === 'Flagged' ? 'Reviewed' as const : 'Flagged' as const;
-        return { ...log, status: nextStatus };
+  useEffect(() => {
+    if (adminCloudAuthStatus !== 'authorized') return;
+    let isMounted = true;
+    setIsLoadingSecurityLogs((prev) => (!hasFetchedSecurityFirestoreRef.current ? true : prev));
+    const unsubscribe = subscribeToSecurityIncidentsFromFirestore(
+      (cloudIncidents) => {
+        if (!isMounted) return;
+        hasFetchedSecurityFirestoreRef.current = true;
+        setIsLoadingSecurityLogs(false);
+        setSecuritySyncNotice(null);
+        setSecurityLogsList((prev) => {
+          const merged = mergeSecurityAuditLogs(cloudIncidents || [], prev);
+          try {
+            localStorage.setItem('quizkart_security_logs', JSON.stringify(merged));
+          } catch {}
+          return merged;
+        });
+      },
+      (err) => {
+        if (!isMounted) return;
+        setIsLoadingSecurityLogs(false);
+        if (err?.message) {
+          setSecuritySyncNotice(err.message);
+        }
       }
-      return log;
-    });
-    saveSecurityLogs(updated);
+    );
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
+  }, [adminCloudAuthStatus]);
+
+  useEffect(() => {
+    setSecurityPage(1);
+  }, [securityFilter, securitySearch]);
+
+  const handleOpenIncidentReview = (log: SecurityViolationLog) => {
     soundFx.playClick();
-    showToast(`Log #${id} status updated.`);
+    setReviewingIncidentId(log.id);
+    setPendingReviewAction(null);
+    setReviewNoteInput(log.reviewNote || '');
+    setShowMaskedIpInReview(false);
   };
 
-  const handleExportSecurityReport = async () => {
-    const report = {
-      platform: 'QuizKart Competitive Proctored Arena',
-      exportDate: new Date().toISOString(),
-      totalViolations: securityLogsList.length,
-      logs: securityLogsList
-    };
-    soundFx.playClick();
-    const success = await safeCopyToClipboard(JSON.stringify(report, null, 2));
-    if (success) {
-      showToast('Audit report copied to clipboard in JSON format!');
-    } else {
-      showToast('Could not copy report to clipboard.', 'info');
+  const handleCloseIncidentReview = () => {
+    if (isSavingReviewDecision) return;
+    setReviewingIncidentId(null);
+    setPendingReviewAction(null);
+    setReviewNoteInput('');
+    setShowMaskedIpInReview(false);
+  };
+
+  const handleSaveIncidentReviewDecision = async (
+    targetLog: SecurityViolationLog,
+    action: 'confirm_disqualification' | 'clear_violation' | 'keep_under_review'
+  ) => {
+    if (isSavingReviewDecision) return;
+    const adminCtx = getActiveAdminAuthContext();
+    const isVerified = isFirebaseVerifiedAdmin(adminCtx.user);
+
+    if (!isVerified) {
+      showToast('Authorized Admin Google sign-in required to save audit decisions.', 'info');
+      return;
+    }
+
+    setIsSavingReviewDecision(true);
+    try {
+      const trimmedNote = reviewNoteInput.trim();
+      const targetAttemptId = targetLog.attemptId || (targetLog.source === 'firestore' ? targetLog.id : '');
+
+      if (targetAttemptId) {
+        const res = await updateSecurityIncidentReviewInFirestore({
+          attemptId: targetAttemptId,
+          entryId: targetLog.entryId,
+          action,
+          reviewNote: trimmedNote || undefined
+        });
+
+        if (!res.ok) {
+          showToast(res.error || 'Failed to save review decision to Firestore.', 'info');
+          return;
+        }
+
+        const updated = securityLogsList.map((item) => {
+          if (item.id !== targetLog.id) return item;
+          return {
+            ...item,
+            status: res.status || item.status,
+            securityBreached: res.securityBreached !== undefined ? res.securityBreached : item.securityBreached,
+            reviewedBy: res.reviewedBy,
+            reviewedAt: res.reviewedAt,
+            reviewAction: action,
+            ...(trimmedNote ? { reviewNote: trimmedNote } : {})
+          };
+        });
+        saveSecurityLogs(updated);
+      } else {
+        const adminEmail = (adminCtx.user?.email || AUTHORIZED_ADMIN_EMAIL).trim().toLowerCase();
+        const reviewedAt = new Date().toISOString();
+        const nextStatus: SecurityViolationLog['status'] =
+          action === 'confirm_disqualification'
+            ? 'Disqualified'
+            : action === 'clear_violation'
+            ? 'Cleared'
+            : 'Under Review';
+
+        const updated = securityLogsList.map((item) => {
+          if (item.id !== targetLog.id) return item;
+          return {
+            ...item,
+            status: nextStatus,
+            securityBreached: action === 'clear_violation' ? false : true,
+            reviewedBy: adminEmail,
+            reviewedAt,
+            reviewAction: action,
+            ...(trimmedNote ? { reviewNote: trimmedNote } : {})
+          };
+        });
+        saveSecurityLogs(updated);
+      }
+
+      soundFx.playSuccess();
+      showToast(`Incident ${formatSecurityIncidentId(targetLog)} decision saved.`);
+      setPendingReviewAction(null);
+      setReviewingIncidentId(null);
+      setShowMaskedIpInReview(false);
+    } finally {
+      setIsSavingReviewDecision(false);
     }
   };
 
@@ -3441,7 +4489,9 @@ RULES:
         const timerSaved = localStorage.getItem('quizkart_global_quiz_timer');
         if (timerSaved) setContestTimerSeconds(parseInt(timerSaved, 10));
         const secSaved = localStorage.getItem('quizkart_security_logs');
-        if (secSaved) setSecurityLogsList(JSON.parse(secSaved));
+        const localFiltered = secSaved ? filterRealSecurityLogs(JSON.parse(secSaved)) : [];
+        setSecurityLogsList(localFiltered);
+        syncSecurityIncidentsFromFirestore(true).catch(() => {});
       } catch {}
       setIsRefreshing(false);
       soundFx.playSuccess();
@@ -3463,13 +4513,13 @@ RULES:
   const filteredQuestions = (questions || []).filter(q => {
     if (!q || q.id == null) return false;
 
-    if (questionSearch.trim()) {
-      const s = questionSearch.toLowerCase().trim();
+    if (debouncedQuestionSearch.trim()) {
+      const s = debouncedQuestionSearch.toLowerCase().trim();
       const blockNum = Number(q.blockNumber) || 0;
       const assignedUser = q.assignedUserId 
         ? String(q.assignedUserId).toLowerCase() 
         : (blockNum > 0 ? getBlockAssignedUserId(blockNum, [q], registeredUsersList).toLowerCase() : '');
-      const searchable = `${q.id} ${q.stem || ''} ${q.question || ''} ${q.category || ''} ${q.subject || ''} ${q.explanation || ''} ${assignedUser} block ${blockNum}`.toLowerCase();
+      const searchable = `${q.id} ${q.stem || ''} ${q.question || ''} ${q.questionHi || ''} ${q.questionEn || ''} ${q.category || ''} ${q.subject || ''} ${q.explanation || ''} ${assignedUser} block ${blockNum}`.toLowerCase();
       if (!searchable.includes(s)) return false;
     }
 
@@ -3489,8 +4539,8 @@ RULES:
     const normalizedStatus = String(d.status || 'pending').trim().toLowerCase();
     if (depositFilter !== 'all' && normalizedStatus !== depositFilter) return false;
 
-    if (depositSearch.trim()) {
-      const q = depositSearch.trim().toLowerCase();
+    if (debouncedDepositSearch.trim()) {
+      const q = debouncedDepositSearch.trim().toLowerCase();
       const name = (d.userName || '').toLowerCase();
       const phone = (d.phone || '').toLowerCase();
       const utr = (d.utrNumber || '').toLowerCase();
@@ -3549,9 +4599,10 @@ RULES:
     contests.find(c => c.id === selectedLedgerContestId) || activeContest || contests?.[0] || null;
 
   const enrichLeaderboardWithRegisteredUsers = (mapped: LeaderboardEntry[], rawEntries: any[]): LeaderboardEntry[] => {
+    const usersSnapshot = registeredUsersListRef.current || registeredUsersList;
     return mapped.map(item => {
       const raw = rawEntries.find(r => r.entryId === item.entryId && (!item.ownerUid || r.ownerUid === item.ownerUid));
-      const matchedUser = registeredUsersList.find(u =>
+      const matchedUser = usersSnapshot.find(u =>
         (item.ownerUid && (u.uid === item.ownerUid || u.id === item.ownerUid || u.customUserId === item.ownerUid)) ||
         (raw?.userEmail && u.email && u.email.trim().toLowerCase() === String(raw.userEmail).trim().toLowerCase())
       );
@@ -3568,13 +4619,20 @@ RULES:
     });
   };
 
-  // Hydrate persistent Firebase contest entries into Tab 4 Winner Payout Ledger
+  // Hydrate persistent Firebase contest entries into Tab 4 Winner Payout Ledger only when Payouts tab is active
   useEffect(() => {
     const contestId = selectedLedgerContest?.id;
     if (!contestId) {
       setLedgerLeaderboard([]);
       setIsLedgerLoading(false);
       setLedgerSyncError(null);
+      return;
+    }
+
+    if (activeTab !== 'payouts') {
+      if (contestId === activeContest?.id && Array.isArray(leaderboard)) {
+        setLedgerLeaderboard(enrichLeaderboardWithRegisteredUsers(leaderboard, []));
+      }
       return;
     }
 
@@ -3604,20 +4662,6 @@ RULES:
       }
     };
 
-    fetchContestEntriesWithStatusFromFirestore(contestId)
-      .then((res) => {
-        if (!isEffectActive) return;
-        if (res.ok) {
-          handleEntries(res.entries || []);
-        } else {
-          setIsLedgerLoading(false);
-          setLedgerSyncError(res.errorMessage || 'Failed to load contest entries');
-        }
-      })
-      .catch(() => {
-        if (isEffectActive) setIsLedgerLoading(false);
-      });
-
     const unsub = subscribeToContestEntriesFromFirestore(
       contestId,
       handleEntries,
@@ -3631,7 +4675,27 @@ RULES:
       isEffectActive = false;
       unsub();
     };
-  }, [selectedLedgerContest?.id, selectedLedgerContest?.type, activeContest?.id, registeredUsersList.length]);
+  }, [activeTab, selectedLedgerContest?.id, selectedLedgerContest?.type, activeContest?.id]);
+
+  // Re-enrich cached ledger entries in-memory when registeredUsersList loads without re-subscribing Firestore
+  useEffect(() => {
+    const contestId = selectedLedgerContest?.id;
+    if (!contestId || registeredUsersList.length === 0) return;
+    const activeList = contestBackend.getActiveEntries(contestId);
+    if (!activeList || activeList.length === 0) return;
+    const mappedRaw = mapEntriesToLeaderboard(
+      activeList,
+      undefined,
+      selectedLedgerContest?.type === 'product',
+      todayPrize?.brand,
+      todayPrize?.retailValue
+    );
+    const enriched = enrichLeaderboardWithRegisteredUsers(mappedRaw, activeList);
+    setLedgerLeaderboard(enriched);
+    if (contestId === activeContest?.id) {
+      onUpdateLeaderboard(enriched);
+    }
+  }, [registeredUsersList.length]);
 
   const activeLedgerSource = selectedLedgerContest?.id ? ledgerLeaderboard : (leaderboard || []);
 
@@ -3661,12 +4725,16 @@ RULES:
   });
 
 
-  // Filtered Security Logs for Tab 5
+  // Filtered & Paginated Security Logs for Tab 5
   const filteredSecurityLogs = (securityLogsList || []).filter(log => {
     if (!log || !log.id) return false;
-    const matchesSearch = (log.userName || '').toLowerCase().includes(securitySearch.toLowerCase()) ||
-      (log.violationType || '').toLowerCase().includes(securitySearch.toLowerCase()) ||
-      log.id.toLowerCase().includes(securitySearch.toLowerCase());
+    const q = securitySearch.toLowerCase().trim();
+    const formattedId = formatSecurityIncidentId(log).toLowerCase();
+    const matchesSearch = !q ||
+      (log.userName || '').toLowerCase().includes(q) ||
+      String(log.id).toLowerCase().includes(q) ||
+      String(log.attemptId || '').toLowerCase().includes(q) ||
+      formattedId.includes(q);
     if (!matchesSearch) return false;
     if (securityFilter === 'all') return true;
     if (securityFilter === 'critical') return (log.severity || '').includes('Critical');
@@ -3674,6 +4742,16 @@ RULES:
     if (securityFilter === 'warning') return (log.severity || '').includes('Warning');
     return true;
   });
+
+  const totalSecurityPages = Math.max(1, Math.ceil(filteredSecurityLogs.length / SECURITY_PAGE_SIZE));
+  const safeSecurityPage = Math.min(Math.max(1, securityPage), totalSecurityPages);
+  const paginatedSecurityLogs = filteredSecurityLogs.slice(
+    (safeSecurityPage - 1) * SECURITY_PAGE_SIZE,
+    safeSecurityPage * SECURITY_PAGE_SIZE
+  );
+  const reviewingIncident = reviewingIncidentId
+    ? securityLogsList.find((item) => item.id === reviewingIncidentId) || null
+    : null;
 
   return (
     <div id="adminPageView" className="min-h-screen w-full bg-slate-50 text-slate-900 flex flex-col antialiased selection:bg-indigo-500 selection:text-white">
@@ -3898,17 +4976,15 @@ RULES:
             onClick={() => setActiveTab('security')}
             className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'security'
-                ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-md shadow-blue-500/20'
+                ? 'text-white shadow-md'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
             }`}
+            style={activeTab === 'security' ? { background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' } : undefined}
           >
-            <ShieldAlert className="w-4 h-4" />
             <span>Security & Anti-Cheat Logs</span>
-            {securityLogsList.length > 0 && (
-              <span className="px-2 py-0.5 text-[10px] bg-rose-500 text-white font-bold rounded-full">
-                {securityLogsList.length}
-              </span>
-            )}
+            <span className="px-2 py-0.5 text-[10px] bg-yellow-400 text-slate-900 font-bold rounded-full tabular-nums">
+              {securityLogsList.length}
+            </span>
           </button>
 
           {/* Tab: Customer Support Dashboard */}
@@ -3971,32 +5047,38 @@ RULES:
         {(activeTab === 'users' || activeTab === 'contests') && (
           <div
             id="admin-registered-users-box"
-            className="bg-white rounded-3xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-6"
+            className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200 p-4 sm:p-6 shadow-sm space-y-4 overflow-hidden max-w-full box-border"
             style={{ backgroundColor: '#FFFFFF' }}
           >
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100">
-              <div className="flex items-center gap-3">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3.5 border-b border-slate-100 min-w-0 max-w-full">
+              <div className="flex items-center gap-2.5 min-w-0 max-w-full flex-1">
                 <div
-                  className="w-10 h-10 rounded-xl text-white flex items-center justify-center shrink-0 shadow-xs"
+                  className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl text-white flex items-center justify-center shrink-0 shadow-xs"
                   style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
                 >
-                  <Users className="w-5 h-5" />
+                  <Users className="w-4 h-4 sm:w-5 sm:h-5" />
                 </div>
-                <div className="flex items-center gap-2 flex-nowrap shrink-0">
-                  <h3 className="text-base font-black text-slate-900 whitespace-nowrap">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1 max-w-full">
+                  <h3 className="text-sm sm:text-base font-black text-slate-900 whitespace-nowrap leading-tight">
                     Registered Users
                   </h3>
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-black text-white shadow-2xs whitespace-nowrap" style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}>
+                  <span
+                    className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold text-white shadow-2xs whitespace-nowrap inline-flex items-center leading-tight"
+                    style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
+                  >
                     Total: {registeredUsersList.length}
                   </span>
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-black text-white shadow-2xs whitespace-nowrap inline-flex items-center" style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}>
+                  <span
+                    className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold text-white shadow-2xs whitespace-nowrap inline-flex items-center leading-tight"
+                    style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
+                  >
                     Active: {registeredUsersList.filter((u) => isUserSessionActive(u)).length}
                   </span>
                 </div>
               </div>
 
               {/* Search & Date Preset Filter Controls (Compact & Contained) */}
-              <div className="flex flex-wrap items-center gap-2 w-full md:w-auto md:justify-end max-w-full box-border overflow-hidden">
+              <div className="flex flex-wrap items-center gap-2 w-full md:w-auto md:justify-end min-w-0 max-w-full shrink-0 box-border">
                 {/* Date Filter Dropdown Selector with Preset Options & Custom Time Modal Trigger */}
                 <div
                   className="inline-flex items-center gap-1 bg-white border border-slate-200 rounded-xl px-2 py-1 max-w-full overflow-hidden shrink-0 box-border"
@@ -4065,7 +5147,7 @@ RULES:
                 </div>
 
                 {/* Compact Search Bar */}
-                <div className="relative w-36 sm:w-48 max-w-full min-w-0 shrink-0 box-border overflow-hidden">
+                <div className="relative flex-1 sm:flex-none sm:w-44 min-w-[120px] max-w-full box-border overflow-hidden">
                   <input
                     type="text"
                     value={userSearchQuery}
@@ -4224,8 +5306,8 @@ RULES:
                   if (userEndDate && regDateOnly > userEndDate) return false;
                 }
 
-                if (!userSearchQuery.trim()) return true;
-                const q = userSearchQuery.toLowerCase();
+                if (!debouncedUserSearchQuery.trim()) return true;
+                const q = debouncedUserSearchQuery.toLowerCase();
                 const uNum = extractNumericUserNumber(u);
                 const seqId = (u.customUserId || u.id || (uNum < 999999 ? `QK-USR-${uNum}` : `QK-USR-${1001 + idx}`)).toLowerCase();
                 return (
@@ -4263,21 +5345,21 @@ RULES:
                   {isUsersCloudAuthRequired && adminCloudAuthStatus !== 'checking' && (
                     <div
                       id="admin-users-cloud-auth-banner"
-                      className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      className={`max-w-2xl rounded-xl border px-3 py-2.5 sm:px-3.5 sm:py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
                         adminCloudAuthError
                           ? 'border-rose-200 bg-rose-50/70'
                           : 'border-indigo-200 bg-indigo-50/70'
                       }`}
                     >
-                      <div className="flex items-start gap-3">
+                      <div className="flex items-start sm:items-center gap-2.5 min-w-0">
                         <div
-                          className="w-9 h-9 rounded-xl text-white flex items-center justify-center shrink-0"
+                          className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg text-white flex items-center justify-center shrink-0"
                           style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
                         >
                           <ShieldCheck className="w-4 h-4" />
                         </div>
-                        <div className="space-y-1">
-                          <div className="text-xs font-black text-slate-900">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight">
                             {adminCloudAuthStatus === 'unauthorized_account'
                               ? 'Unauthorized Google Account Signed In'
                               : adminCloudAuthStatus === 'permission_denied'
@@ -4287,12 +5369,19 @@ RULES:
                               : 'Admin Verification Required'}
                           </div>
                           {adminCloudAuthError || adminCloudAuthStatus === 'error' ? (
-                            <p className="text-[11px] font-semibold text-rose-700">
-                              {adminCloudAuthError || 'Unable to connect to Google Sign-In. Please check your connection and try again.'}
-                            </p>
+                            <div className="space-y-0.5">
+                              <p className="text-[11px] font-semibold text-rose-700 leading-snug break-words">
+                                {adminCloudAuthError || 'Unable to connect to Google Sign-In. Please check your connection and try again.'}
+                              </p>
+                              {adminCloudAuthError && adminCloudAuthError.includes('not authorized in Firebase Authentication Authorized Domains') && (
+                                <p className="text-[10px] font-medium text-rose-600 leading-snug">
+                                  Add this domain in Firebase Console → Authentication → Settings → Authorized domains.
+                                </p>
+                              )}
+                            </div>
                           ) : (
-                            <p className="text-[11px] font-medium text-slate-600">
-                              Sign in with your authorized Google account to securely access live registered users.
+                            <p className="text-[11px] font-medium text-slate-600 leading-snug">
+                              Sign in with your authorized Google account to view live registered users.
                             </p>
                           )}
                         </div>
@@ -4301,7 +5390,7 @@ RULES:
                         type="button"
                         disabled={isAuthorizingAdminGoogle}
                         onClick={handleAuthorizeAdminGoogleSync}
-                        className="px-4 py-2 rounded-xl text-xs font-bold text-white shadow-sm hover:opacity-95 cursor-pointer shrink-0 inline-flex items-center gap-1.5 disabled:opacity-60"
+                        className="px-3 py-1.5 rounded-lg text-[11px] font-bold text-white shadow-xs hover:opacity-95 cursor-pointer shrink-0 inline-flex items-center justify-center gap-1.5 self-start sm:self-auto whitespace-nowrap disabled:opacity-60"
                         style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
                       >
                         {isAuthorizingAdminGoogle && (
@@ -4317,9 +5406,20 @@ RULES:
                   )}
 
                   {!isUsersCloudAuthRequired && adminCloudAuthStatus === 'authorized' && adminCloudAuthError && (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-[11px] font-semibold text-amber-800 flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
-                      <span>{adminCloudAuthError}</span>
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-[11px] font-semibold text-amber-800 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                        <span>{adminCloudAuthError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isRetryingUsersSync}
+                        onClick={handleRetryUsersSync}
+                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shrink-0 inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isRetryingUsersSync ? 'animate-spin' : ''}`} />
+                        <span>{isRetryingUsersSync ? 'Syncing...' : 'Retry Sync'}</span>
+                      </button>
                     </div>
                   )}
 
@@ -4342,6 +5442,12 @@ RULES:
                             <td colSpan={7} className="py-6 px-4 text-center text-xs font-medium text-slate-400 bg-white" style={{ backgroundColor: '#FFFFFF' }}>
                               {isUsersCloudAuthRequired
                                 ? 'Authorize Admin Google Sync above to view central Firestore users.'
+                                : adminCloudAuthStatus === 'checking'
+                                ? 'Loading registered users from Firestore...'
+                                : adminCloudAuthError
+                                ? adminCloudAuthError
+                                : (debouncedUserSearchQuery.trim() || userDatePreset !== 'all')
+                                ? 'No registered users match your current search or date filter.'
                                 : 'No registered users found.'}
                             </td>
                           </tr>
@@ -5181,6 +6287,90 @@ RULES:
                   </div>
                 </div>
 
+                {/* Bilingual English / Hindi Auto-Translation & Override Section */}
+                <div className="rounded-2xl border border-[#EAECF0] p-4 bg-white space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Languages className="w-4 h-4 text-[#417CF4]" />
+                      <span className="text-xs font-bold text-slate-900">Bilingual Support (English ↔ हिन्दी)</span>
+                      {qTranslationStatus === 'complete' && (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
+                          Bilingual Ready
+                        </span>
+                      )}
+                      {qTranslationStatus === 'failed' && (
+                        <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 text-[10px] font-bold border border-amber-200">
+                          Translation Pending
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowBilingualPreview((v) => !v)}
+                        className="px-3 py-1.5 rounded-xl border border-[#EAECF0] bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-bold cursor-pointer"
+                      >
+                        {showBilingualPreview ? 'Hide EN / HI Fields' : 'Edit EN / HI Fields'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={qTranslationStatus === 'translating'}
+                        onClick={handleAutoTranslateSingleQuestion}
+                        className="px-3.5 py-1.5 rounded-xl text-white text-[11px] font-bold shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95 disabled:opacity-60"
+                        style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
+                      >
+                        {qTranslationStatus === 'translating' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-white" />
+                        ) : (
+                          <Languages className="w-3.5 h-3.5 text-white" />
+                        )}
+                        <span>{qTranslationStatus === 'translating' ? 'Translating...' : 'Auto-Translate EN ↔ HI'}</span>
+                      </button>
+                    </div>
+                  </div>
+                  {qTranslationError && (
+                    <p className="text-[11px] text-amber-700 font-medium">{qTranslationError}</p>
+                  )}
+                  {showBilingualPreview && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[#EAECF0]">
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-bold text-slate-800 uppercase tracking-wider">English Version</div>
+                        <textarea
+                          rows={2}
+                          placeholder="English question stem..."
+                          value={qTextEn}
+                          onChange={(e) => setQTextEn(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-[#EAECF0] text-xs text-slate-900 bg-white focus:outline-none focus:border-[#4A7DF3]"
+                        />
+                        <div className="grid grid-cols-2 gap-2">
+                          <input type="text" placeholder="Option A (EN)" value={qOptionAEn} onChange={(e) => setQOptionAEn(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                          <input type="text" placeholder="Option B (EN)" value={qOptionBEn} onChange={(e) => setQOptionBEn(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                          <input type="text" placeholder="Option C (EN)" value={qOptionCEn} onChange={(e) => setQOptionCEn(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                          <input type="text" placeholder="Option D (EN)" value={qOptionDEn} onChange={(e) => setQOptionDEn(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                        </div>
+                        <input type="text" placeholder="Explanation (EN)" value={qExplanationEn} onChange={(e) => setQExplanationEn(e.target.value)} className="w-full px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                      </div>
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-bold text-slate-800 uppercase tracking-wider">Hindi Version (हिन्दी)</div>
+                        <textarea
+                          rows={2}
+                          placeholder="हिन्दी प्रश्न..."
+                          value={qTextHi}
+                          onChange={(e) => setQTextHi(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-[#EAECF0] text-xs text-slate-900 bg-white focus:outline-none focus:border-[#4A7DF3]"
+                        />
+                        <div className="grid grid-cols-2 gap-2">
+                          <input type="text" placeholder="विकल्प A (HI)" value={qOptionAHi} onChange={(e) => setQOptionAHi(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                          <input type="text" placeholder="विकल्प B (HI)" value={qOptionBHi} onChange={(e) => setQOptionBHi(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                          <input type="text" placeholder="विकल्प C (HI)" value={qOptionCHi} onChange={(e) => setQOptionCHi(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                          <input type="text" placeholder="विकल्प D (HI)" value={qOptionDHi} onChange={(e) => setQOptionDHi(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                        </div>
+                        <input type="text" placeholder="व्याख्या (HI)" value={qExplanationHi} onChange={(e) => setQExplanationHi(e.target.value)} className="w-full px-2.5 py-1.5 rounded-lg border border-[#EAECF0] text-xs bg-white" />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* Submit Actions */}
                 <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#EAECF0]">
                   <button
@@ -5210,6 +6400,22 @@ RULES:
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    disabled={isTranslatingMissingLibrary}
+                    onClick={handleTranslateMissingLibrary}
+                    className="px-4 py-2.5 rounded-xl text-xs font-bold text-white transition-all whitespace-nowrap shadow-xs flex items-center gap-1.5 cursor-pointer active:scale-95 disabled:opacity-60"
+                    style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
+                    title="Auto-translate any Question Library entries missing Hindi or English text"
+                  >
+                    {isTranslatingMissingLibrary ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-white" />
+                    ) : (
+                      <Languages className="w-3.5 h-3.5 text-white" />
+                    )}
+                    <span>{isTranslatingMissingLibrary ? 'Translating...' : 'Translate Missing'}</span>
+                  </button>
+
                   {/* Prominent Red Button "Delete Selected" activates when checkboxes are checked */}
                   <button
                     type="button"
@@ -6328,6 +7534,8 @@ RULES:
                         const displayId = formatDepositId(dep.id, globalIdx + 1);
                         const isSelected = selectedDepositIds.includes(dep.id);
                         const isPending = dep.status === 'pending';
+                        const isDepositRowBusy =
+                          processingDepositIds.has(dep.id) || processingDepositIds.has(formatDepositId(dep.id));
 
                         return (
                           <tr 
@@ -6409,23 +7617,26 @@ RULES:
                                   <>
                                     <button
                                       type="button"
+                                      disabled={isDepositRowBusy}
                                       onClick={() => handleApproveDeposit(dep.id)}
-                                      className="px-3 py-1.5 rounded-xl text-white font-bold text-xs shadow-xs transition-all hover:opacity-95 active:scale-95 cursor-pointer"
+                                      className="px-3 py-1.5 rounded-xl text-white font-bold text-xs shadow-xs transition-all hover:opacity-95 active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                       style={{ background: 'linear-gradient(135deg, #2563eb 0%, #3b82f6 50%, #059669 100%)' }}
                                     >
                                       Approve
                                     </button>
                                     <button
                                       type="button"
+                                      disabled={isDepositRowBusy}
                                       onClick={() => handleRejectDeposit(dep.id)}
-                                      className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs border border-rose-200 transition-all cursor-pointer"
+                                      className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs border border-rose-200 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                     >
                                       Reject
                                     </button>
                                     <button
                                       type="button"
+                                      disabled={isDepositRowBusy}
                                       onClick={() => handleCancelDeposit(dep.id)}
-                                      className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs border border-slate-300 transition-all cursor-pointer"
+                                      className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs border border-slate-300 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                     >
                                       Cancel
                                     </button>
@@ -6963,76 +8174,46 @@ RULES:
         {/* TAB 5: SECURITY & ANTI-CHEAT VIOLATION LOGS                */}
         {/* ========================================================= */}
         {activeTab === 'security' && (
-          <div className="space-y-6">
-            <div className="bg-white rounded-3xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-6">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-rose-50 border border-rose-100 text-rose-600 flex items-center justify-center shrink-0">
-                    <ShieldAlert className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-base font-black text-slate-900">
-                      Proctored Anti-Cheat Violation Audit Logs
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Real-time telemetry capturing tab switches, window blurs, keyboard traps, print screens, and OCR bypass attempts.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleSimulateSecurityBreach}
-                    className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold border border-rose-200 transition-all cursor-pointer flex items-center gap-1.5"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Simulate Breach Incident</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleExportSecurityReport}
-                    className="px-3.5 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold border border-slate-200 transition-all cursor-pointer flex items-center gap-1.5"
-                  >
-                    <Download className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Export Audit Report</span>
-                  </button>
-                  {securityLogsList.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleClearSecurityLogs}
-                      className="px-3 py-2 rounded-xl text-slate-400 hover:text-rose-600 text-xs font-bold hover:bg-rose-50 transition-colors cursor-pointer"
-                    >
-                      Clear Logs
-                    </button>
-                  )}
-                </div>
+          <div className="space-y-4">
+            {/* Summary & Audit Logs Container */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 shadow-sm space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3.5 border-b border-slate-100">
+                <h3 className="text-base sm:text-lg font-black text-slate-900">
+                  Anti-Cheat Audit Logs
+                </h3>
+                {securitySyncNotice && (
+                  <p className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">
+                    {securitySyncNotice}
+                  </p>
+                )}
               </div>
 
               {/* Telemetry Overview Cards */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
-                  <p className="text-slate-500 text-xs font-medium">Total Violations Trapped</p>
-                  <p className="text-2xl font-black text-slate-900 mt-1">{securityLogsList.length}</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="px-4 py-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <p className="text-slate-500 text-xs font-semibold">Total Violations</p>
+                  <p className="text-2xl font-black text-slate-900 mt-1 tabular-nums">{securityLogsList.length}</p>
                 </div>
-                <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200">
-                  <p className="text-rose-700 text-xs font-medium">Auto-Disqualifications Enforced</p>
-                  <p className="text-2xl font-black text-rose-900 mt-1">
-                    {securityLogsList.filter(l => l.severity.includes('Critical')).length}
-                  </p>
-                </div>
-                <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200">
-                  <p className="text-emerald-700 text-xs font-medium">Anti-Cheat Engine Status</p>
-                  <p className="text-xs font-black text-emerald-900 mt-2 flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                    ATOMIC CLOCK & CANVAS OCR ARMED
+                <div className="px-4 py-3.5 rounded-xl bg-rose-50/50 border border-rose-200/80">
+                  <p className="text-rose-700 text-xs font-semibold">Auto-Disqualified</p>
+                  <p className="text-2xl font-black text-rose-900 mt-1 tabular-nums">
+                    {
+                      securityLogsList.filter(
+                        (l) =>
+                          l.status === 'Disqualified' ||
+                          (l.status !== 'Cleared' &&
+                            l.status !== 'Dismissed' &&
+                            l.securityBreached !== false &&
+                            (l.severity || '').includes('Critical'))
+                      ).length
+                    }
                   </p>
                 </div>
               </div>
 
-              {/* Filters & Search */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-2">
+              {/* Filters & Search Container */}
+              <div className="p-3.5 rounded-xl bg-slate-50/80 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2 flex-wrap">
                   {[
                     { key: 'all', label: `All Incidents (${securityLogsList.length})` },
                     { key: 'critical', label: 'Critical' },
@@ -7042,99 +8223,400 @@ RULES:
                       key={p.key}
                       type="button"
                       onClick={() => setSecurityFilter(p.key as typeof securityFilter)}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                      className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                         securityFilter === p.key
-                          ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                          ? 'text-white shadow-xs'
+                          : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
                       }`}
+                      style={securityFilter === p.key ? { background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' } : undefined}
                     >
                       {p.label}
                     </button>
                   ))}
                 </div>
 
-                <div className="relative w-full sm:w-64">
-                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <div className="w-full sm:w-64">
                   <input
                     type="text"
                     value={securitySearch}
                     onChange={(e) => setSecuritySearch(e.target.value)}
-                    placeholder="Search candidate or reason..."
-                    className="w-full pl-9 pr-4 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/20 bg-white"
+                    placeholder="Search by name or incident ID…"
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/20 bg-white text-slate-900 placeholder:text-slate-400"
                   />
                 </div>
               </div>
 
-              {/* Incidents Table */}
-              <div className="overflow-x-auto rounded-2xl border border-slate-200">
-                <table className="w-full text-left text-xs border-collapse">
+              {/* Incidents Table Container */}
+              <div className="w-full overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                <table className="w-full min-w-[1140px] table-fixed text-left text-xs border-collapse">
+                  <colgroup>
+                    <col style={{ width: '135px' }} />
+                    <col style={{ width: '165px' }} />
+                    <col style={{ width: '280px' }} />
+                    <col style={{ width: '135px' }} />
+                    <col style={{ width: '120px' }} />
+                    <col style={{ width: '175px' }} />
+                    <col style={{ width: '130px' }} />
+                  </colgroup>
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-slate-700">
-                      <th className="py-3 px-4 font-bold w-24">Incident ID</th>
-                      <th className="py-3 px-4 font-bold">Candidate</th>
-                      <th className="py-3 px-4 font-bold">Violation Reason</th>
-                      <th className="py-3 px-4 font-bold">Proctor Severity</th>
-                      <th className="py-3 px-4 font-bold">Device Fingerprint</th>
-                      <th className="py-3 px-4 font-bold text-right">Audit Review</th>
+                      <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-left">Incident ID</th>
+                      <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-left">Candidate</th>
+                      <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-left">Violation</th>
+                      <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-left">Date & Time</th>
+                      <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-center">Severity</th>
+                      <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-left">Device</th>
+                      <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-right">Review Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredSecurityLogs.length === 0 ? (
+                    {isLoadingSecurityLogs && filteredSecurityLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-8 text-center text-slate-400">
-                          No security incidents matching current filter.
+                        <td colSpan={7} className="py-10 text-center text-xs text-slate-500 font-medium">
+                          Loading security incidents…
+                        </td>
+                      </tr>
+                    ) : paginatedSecurityLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-10 text-center text-xs text-slate-500 font-medium">
+                          No security incidents found.
                         </td>
                       </tr>
                     ) : (
-                      filteredSecurityLogs.map((log) => (
-                        <tr key={log.id} className="hover:bg-slate-50/70 transition-colors">
-                          <td className="py-3.5 px-4 font-mono font-bold text-slate-500">
-                            {log.id}
-                            <span className="block text-[10px] text-slate-400 font-normal">{log.timestamp}</span>
-                          </td>
-                          <td className="py-3.5 px-4">
-                            <p className="font-bold text-slate-900">{log.userName}</p>
-                            <p className="text-[11px] text-slate-400">{log.city || 'India'} • {log.phone}</p>
-                          </td>
-                          <td className="py-3.5 px-4">
-                            <p className="font-bold text-rose-950 flex items-center gap-1.5">
-                              <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
-                              <span>{log.violationType}</span>
-                            </p>
-                            <p className="text-[10px] text-slate-500 mt-0.5">{log.actionTaken}</p>
-                          </td>
-                          <td className="py-3.5 px-4">
-                            <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                              log.severity.includes('Critical')
-                                ? 'bg-rose-100 text-rose-800'
-                                : 'bg-amber-100 text-amber-800'
-                            }`}>
-                              {log.severity}
-                            </span>
-                          </td>
-                          <td className="py-3.5 px-4 font-mono text-[11px] text-slate-600 max-w-[200px] truncate">
-                            {log.deviceInfo}
-                          </td>
-                          <td className="py-3.5 px-4 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleLogReviewStatus(log.id)}
-                              className={`px-3 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                                log.status === 'Reviewed'
-                                  ? 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                                  : 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
-                              }`}
-                            >
-                              {log.status === 'Reviewed' ? '✓ Reviewed' : 'Flagged (Disqualified)'}
-                            </button>
-                          </td>
-                        </tr>
-                      ))
+                      paginatedSecurityLogs.map((log) => {
+                        const dt = splitSecurityTimestamp(log.timestamp);
+                        const severityLabel = formatSecuritySeverityLabel(log.severity, log.status, log.securityBreached);
+                        const deviceLabel = formatConciseSecurityDevice(log.deviceInfo, log.deviceModel);
+                        const reviewLabel = formatSecurityReviewStatus(log.status);
+                        return (
+                          <tr key={log.id} className="hover:bg-slate-50/70 transition-colors">
+                            <td className="py-3 px-4 font-mono font-bold text-slate-700 whitespace-nowrap align-middle text-left">
+                              {formatSecurityIncidentId(log)}
+                            </td>
+                            <td className="py-3 px-4 align-middle text-left">
+                              <div className="font-semibold text-slate-900 truncate" title={log.userName?.trim() || 'Unknown'}>
+                                {log.userName?.trim() || 'Unknown'}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-slate-700 align-middle text-left">
+                              <div className="break-words leading-snug">
+                                {formatViolationReason(log.violationType)}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap align-middle text-left">
+                              <div className="text-[11px] font-medium text-slate-800 whitespace-nowrap">{dt.date}</div>
+                              {dt.time && (
+                                <div className="text-[10px] text-slate-500 font-mono whitespace-nowrap">{dt.time}</div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap align-middle text-center">
+                              <span
+                                className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${
+                                  severityLabel === 'Disqualified' || severityLabel === 'Critical'
+                                    ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                    : severityLabel === 'High'
+                                    ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                                    : 'bg-slate-100 text-slate-700 border border-slate-200'
+                                }`}
+                              >
+                                {severityLabel}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-slate-600 font-medium align-middle text-left">
+                              <div className="truncate" title={deviceLabel}>
+                                {deviceLabel}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap align-middle text-right">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenIncidentReview(log)}
+                                className={`inline-flex items-center justify-center px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
+                                  reviewLabel === 'Disqualified'
+                                    ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
+                                    : reviewLabel === 'Cleared'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                                    : reviewLabel === 'Reviewed'
+                                    ? 'bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200'
+                                    : 'bg-white text-slate-800 border border-slate-300 hover:bg-slate-50 shadow-2xs'
+                                }`}
+                              >
+                                {reviewLabel}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
               </div>
+
+              {/* Pagination Controls (10 incidents per page inside QuizKart blue-to-teal gradient box) */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                <p className="text-xs text-slate-500 font-medium tabular-nums">
+                  {filteredSecurityLogs.length === 0
+                    ? 'Showing 0 of 0 incidents'
+                    : `Showing ${(safeSecurityPage - 1) * SECURITY_PAGE_SIZE + 1}–${Math.min(
+                        safeSecurityPage * SECURITY_PAGE_SIZE,
+                        filteredSecurityLogs.length
+                      )} of ${filteredSecurityLogs.length} incident${filteredSecurityLogs.length === 1 ? '' : 's'}`}
+                </p>
+                <div
+                  className="inline-flex items-center rounded-xl text-white font-bold text-xs shadow-md overflow-hidden select-none self-end sm:self-auto"
+                  style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
+                >
+                  <button
+                    type="button"
+                    disabled={safeSecurityPage <= 1}
+                    onClick={() => {
+                      soundFx.playClick();
+                      setSecurityPage((p) => Math.max(1, p - 1));
+                    }}
+                    className="px-3.5 py-2 text-white hover:bg-black/15 active:bg-black/25 disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-all cursor-pointer flex items-center justify-center"
+                    title="Previous Page"
+                    aria-label="Previous Page"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5 text-white" />
+                  </button>
+                  <span className="px-3.5 py-2 text-white font-bold text-xs tracking-wider min-w-[60px] text-center tabular-nums">
+                    {safeSecurityPage} / {totalSecurityPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeSecurityPage >= totalSecurityPages}
+                    onClick={() => {
+                      soundFx.playClick();
+                      setSecurityPage((p) => Math.min(totalSecurityPages, p + 1));
+                    }}
+                    className="px-3.5 py-2 text-white hover:bg-black/15 active:bg-black/25 disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-all cursor-pointer flex items-center justify-center"
+                    title="Next Page"
+                    aria-label="Next Page"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5 text-white" />
+                  </button>
+                </div>
+              </div>
             </div>
+
+            {/* Incident Review Modal */}
+            {reviewingIncident && (
+              <div
+                className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+                onClick={handleCloseIncidentReview}
+              >
+                <div
+                  className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full p-5 sm:p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Incident Review
+                      </p>
+                      <h4 className="text-base font-black text-slate-900 font-mono mt-0.5">
+                        {formatSecurityIncidentId(reviewingIncident)}
+                      </h4>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCloseIncidentReview}
+                      disabled={isSavingReviewDecision}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                      aria-label="Close incident review"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Genuine Incident Evidence & Details */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                      <p className="text-slate-500 font-medium">Candidate</p>
+                      <p className="font-bold text-slate-900 mt-0.5">
+                        {reviewingIncident.userName?.trim() || 'Unknown'}
+                      </p>
+                      {reviewingIncident.userEmail && (
+                        <p className="text-[11px] text-slate-500 mt-0.5 break-all">
+                          {reviewingIncident.userEmail}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                      <p className="text-slate-500 font-medium">Recorded Timestamp</p>
+                      <p className="font-semibold text-slate-900 mt-0.5 font-mono text-[11px]">
+                        {reviewingIncident.timestamp || reviewingIncident.submittedAt || '—'}
+                      </p>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 sm:col-span-2">
+                      <p className="text-slate-500 font-medium">Violation Details</p>
+                      <p className="font-semibold text-slate-900 mt-0.5">
+                        {formatViolationReason(reviewingIncident.violationType)}
+                      </p>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                      <p className="text-slate-500 font-medium">Device</p>
+                      <p className="font-semibold text-slate-900 mt-0.5">
+                        {formatConciseSecurityDevice(reviewingIncident.deviceInfo, reviewingIncident.deviceModel)}
+                      </p>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                      <p className="text-slate-500 font-medium">Current Review Status</p>
+                      <p className="font-bold text-slate-900 mt-0.5">
+                        {formatSecurityReviewStatus(reviewingIncident.status)}
+                      </p>
+                    </div>
+
+                    {reviewingIncident.attemptId && (
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 sm:col-span-2">
+                        <p className="text-slate-500 font-medium">Linked Attempt & Contest</p>
+                        <p className="text-[11px] text-slate-700 font-mono mt-0.5 break-all">
+                          Attempt: {reviewingIncident.attemptId}
+                          {reviewingIncident.contestId ? ` • Contest: ${reviewingIncident.contestId}` : ''}
+                        </p>
+                        {reviewingIncident.score !== undefined && (
+                          <p className="text-[11px] text-slate-600 mt-1">
+                            Recorded Score: {reviewingIncident.score}/{reviewingIncident.totalQuestions || 10}
+                            {reviewingIncident.timeTakenSeconds !== undefined
+                              ? ` • Time: ${reviewingIncident.timeTakenSeconds}s`
+                              : ''}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {reviewingIncident.ipAddress && (
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 sm:col-span-2 flex items-center justify-between gap-2">
+                        <div>
+                          <p className="text-slate-500 font-medium">Recorded IP Address</p>
+                          <p className="font-mono text-[11px] font-semibold text-slate-800 mt-0.5">
+                            {showMaskedIpInReview && isFirebaseVerifiedAdmin(getActiveAdminAuthContext().user)
+                              ? reviewingIncident.ipAddress
+                              : maskIpAddress(reviewingIncident.ipAddress)}
+                          </p>
+                        </div>
+                        {isFirebaseVerifiedAdmin(getActiveAdminAuthContext().user) && (
+                          <button
+                            type="button"
+                            onClick={() => setShowMaskedIpInReview((v) => !v)}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                          >
+                            {showMaskedIpInReview ? 'Hide IP' : 'Reveal IP'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {(reviewingIncident.reviewedBy || reviewingIncident.reviewedAt) && (
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 sm:col-span-2">
+                        <p className="text-slate-500 font-medium">Last Review Audit</p>
+                        <p className="text-[11px] text-slate-700 mt-0.5">
+                          {reviewingIncident.reviewedBy ? `Reviewer: ${reviewingIncident.reviewedBy}` : ''}
+                          {reviewingIncident.reviewedBy && reviewingIncident.reviewedAt ? ' • ' : ''}
+                          {reviewingIncident.reviewedAt
+                            ? `Saved: ${formatDepositTimestamp(reviewingIncident.reviewedAt, reviewingIncident.reviewedAt)}`
+                            : ''}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Admin Review Decision Controls */}
+                  {!isFirebaseVerifiedAdmin(getActiveAdminAuthContext().user) ? (
+                    <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 space-y-1">
+                      <p className="font-bold">Read-Only Preview</p>
+                      <p>
+                        Sign in with the authorized Admin Google account ({AUTHORIZED_ADMIN_EMAIL}) to save incident review decisions.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3 pt-1 border-t border-slate-100">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Review Note (Optional)
+                        </label>
+                        <textarea
+                          rows={2}
+                          maxLength={500}
+                          value={reviewNoteInput}
+                          onChange={(e) => setReviewNoteInput(e.target.value)}
+                          placeholder="Add optional verification note for audit history..."
+                          className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-slate-900"
+                        />
+                      </div>
+
+                      {pendingReviewAction ? (
+                        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                          <p className="text-xs font-bold text-slate-900">
+                            {pendingReviewAction === 'confirm_disqualification'
+                              ? 'Confirm Disqualification?'
+                              : 'Confirm Clear Violation?'}
+                          </p>
+                          <p className="text-[11px] text-slate-600 leading-relaxed">
+                            {pendingReviewAction === 'confirm_disqualification'
+                              ? 'This confirms the violation and saves the Disqualified status with your admin identity and timestamp.'
+                              : 'This marks the audit incident as Cleared and removes the violation flag on the record without retroactively recalculating contest scores, rankings, or wallet payouts.'}
+                          </p>
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={isSavingReviewDecision}
+                              onClick={() => setPendingReviewAction(null)}
+                              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingReviewDecision}
+                              onClick={() => handleSaveIncidentReviewDecision(reviewingIncident, pendingReviewAction)}
+                              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold text-white cursor-pointer disabled:opacity-60 ${
+                                pendingReviewAction === 'confirm_disqualification'
+                                  ? 'bg-rose-600 hover:bg-rose-700'
+                                  : 'bg-emerald-600 hover:bg-emerald-700'
+                              }`}
+                            >
+                              {isSavingReviewDecision ? 'Saving…' : 'Confirm & Save'}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={isSavingReviewDecision}
+                            onClick={() => handleSaveIncidentReviewDecision(reviewingIncident, 'keep_under_review')}
+                            className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer disabled:opacity-60"
+                          >
+                            Keep Under Review
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingReviewDecision}
+                            onClick={() => setPendingReviewAction('clear_violation')}
+                            className="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold cursor-pointer disabled:opacity-60"
+                          >
+                            Clear Violation
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingReviewDecision}
+                            onClick={() => setPendingReviewAction('confirm_disqualification')}
+                            className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold cursor-pointer disabled:opacity-60"
+                          >
+                            Confirm Disqualification
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -7409,6 +8891,7 @@ RULES:
                                 adminRepliedAt: Date.now(),
                                 adminName: activeAdminName,
                                 status: 'Resolved',
+                                updatedAt: new Date().toISOString(),
                                 userReadAdminReply: false,
                                 messages: [...existingMsgs, newMsg]
                               };
@@ -7479,12 +8962,13 @@ RULES:
                                   value={ticket.status}
                                   onChange={(e) => {
                                     const newStatus = e.target.value as 'Open' | 'In Progress' | 'Resolved';
+                                    const nowIso = new Date().toISOString();
                                     const raw = localStorage.getItem('quizkart_support_tickets');
                                     const all: SupportTicket[] = raw ? JSON.parse(raw) : supportTickets;
-                                    const updated = all.map(t => t.id === ticket.id ? { ...t, status: newStatus } : t);
+                                    const updated = all.map(t => t.id === ticket.id ? { ...t, status: newStatus, updatedAt: nowIso } : t);
                                     localStorage.setItem('quizkart_support_tickets', JSON.stringify(updated));
                                     setSupportTickets(updated);
-                                    saveSupportTicketToFirestore({ ...ticket, status: newStatus }).catch(() => {});
+                                    saveSupportTicketToFirestore({ ...ticket, status: newStatus, updatedAt: nowIso }).catch(() => {});
                                     window.dispatchEvent(new Event('quizkart_support_tickets_updated'));
                                     showToast(`Ticket ${formattedTicketId} updated to ${newStatus}`);
                                   }}
@@ -7552,10 +9036,10 @@ RULES:
                                 <span className="text-black font-black text-xs uppercase tracking-wider block mb-1">
                                   View Proof
                                 </span>
-                                {ticket.screenshotUrl ? (
+                                {(ticket.screenshotUrl || ticket.imageUrls?.[0]) ? (
                                   <button
                                     type="button"
-                                    onClick={() => setSelectedScreenshotModal(ticket.screenshotUrl!)}
+                                    onClick={() => setSelectedScreenshotModal((ticket.screenshotUrl || ticket.imageUrls?.[0])!)}
                                     className="inline-flex items-center gap-1.5 text-xs text-[#4A7DF3] hover:underline font-bold mt-1 cursor-pointer"
                                   >
                                     <ImageIcon className="w-4 h-4 text-[#4A7DF3]" />

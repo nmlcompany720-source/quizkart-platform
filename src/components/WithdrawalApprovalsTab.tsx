@@ -21,15 +21,19 @@ import {
 import { WithdrawalRequest } from '../types';
 import { soundFx } from '../utils/audio';
 import { safeCopyToClipboard } from '../utils/clipboard';
-import { formatWithdrawalId, formatDepositTimestamp } from '../utils/depositUtils';
+import {
+  formatWithdrawalId,
+  formatDepositTimestamp,
+  getWithdrawalStatusMeta
+} from '../utils/depositUtils';
 
 const PRIMARY_GRADIENT = 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)';
 
 interface WithdrawalApprovalsTabProps {
   withdrawals: WithdrawalRequest[];
   onUpdateWithdrawals: (withdrawals: WithdrawalRequest[]) => void;
-  onApproveWithdrawal: (id: string) => void;
-  onRejectWithdrawal: (id: string, reason?: 'rejected' | 'cancelled') => void;
+  onApproveWithdrawal: (id: string) => Promise<boolean | void> | void;
+  onRejectWithdrawal: (id: string, reason?: 'rejected' | 'cancelled') => Promise<boolean | void> | void;
   onDeleteWithdrawal: (id: string) => void;
   onBulkDeleteWithdrawals: (ids: string[]) => void;
 }
@@ -47,6 +51,7 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
   const [withdrawalDateFilter, setWithdrawalDateFilter] = useState('');
   const [selectedWithdrawalIds, setSelectedWithdrawalIds] = useState<string[]>([]);
   const [withdrawalPage, setWithdrawalPage] = useState<number>(1);
+  const [inFlightActionId, setInFlightActionId] = useState<string | null>(null);
 
   useEffect(() => {
     setWithdrawalPage(1);
@@ -58,11 +63,73 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
 
   useEffect(() => {
     if (!detailWithdrawal) return;
-    const liveMatch = (withdrawals || []).find((w) => w && w.id === detailWithdrawal.id);
+    const normDetailId = formatWithdrawalId(detailWithdrawal.id);
+    const liveMatch = (withdrawals || []).find((w) =>
+      w && (
+        w.id === detailWithdrawal.id ||
+        formatWithdrawalId(w.id) === normDetailId ||
+        (detailWithdrawal.firestoreDocId && w.firestoreDocId === detailWithdrawal.firestoreDocId)
+      )
+    );
     if (liveMatch && liveMatch.status !== detailWithdrawal.status) {
       setDetailWithdrawal(liveMatch);
+    } else if (
+      liveMatch &&
+      (liveMatch.updatedAt !== detailWithdrawal.updatedAt ||
+        liveMatch.payoutStatus !== detailWithdrawal.payoutStatus ||
+        liveMatch.adminActionBy !== detailWithdrawal.adminActionBy)
+    ) {
+      setDetailWithdrawal(liveMatch);
     }
-  }, [withdrawals, detailWithdrawal?.id]);
+  }, [withdrawals, detailWithdrawal?.id, detailWithdrawal?.firestoreDocId, detailWithdrawal?.status, detailWithdrawal?.updatedAt, detailWithdrawal?.payoutStatus]);
+
+  const executeWithdrawalAction = async (
+    targetWth: WithdrawalRequest,
+    action: 'approved' | 'rejected' | 'cancelled'
+  ) => {
+    if (!targetWth?.id || inFlightActionId !== null) return;
+    const normTargetId = formatWithdrawalId(targetWth.id);
+    setInFlightActionId(normTargetId);
+    try {
+      if (action === 'approved') {
+        soundFx.playCelebration();
+        const result = await onApproveWithdrawal(targetWth.id);
+        if (result !== false && detailWithdrawal && (detailWithdrawal.id === targetWth.id || formatWithdrawalId(detailWithdrawal.id) === normTargetId)) {
+          const nowIso = new Date().toISOString();
+          setDetailWithdrawal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'approved',
+                  payoutStatus: 'completed',
+                  approvedAt: prev.approvedAt || nowIso,
+                  completedAt: nowIso,
+                  updatedAt: nowIso
+                }
+              : null
+          );
+        }
+      } else {
+        soundFx.playWrong();
+        const result = await onRejectWithdrawal(targetWth.id, action);
+        if (result !== false && detailWithdrawal && (detailWithdrawal.id === targetWth.id || formatWithdrawalId(detailWithdrawal.id) === normTargetId)) {
+          setDetailWithdrawal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: action,
+                  payoutStatus: 'refunded',
+                  walletRefunded: true,
+                  updatedAt: new Date().toISOString()
+                }
+              : null
+          );
+        }
+      }
+    } finally {
+      setInFlightActionId(null);
+    }
+  };
 
   // Copy handler with feedback
   const handleCopy = async (text: string, fieldName: string) => {
@@ -87,7 +154,14 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
 
     return Array.from(dedupMap.values()).filter((w, idx) => {
       if (!w || !w.id) return false;
-      if (withdrawalFilter !== 'all' && w.status !== withdrawalFilter) return false;
+      const st = String(w.status || 'pending').trim().toLowerCase();
+      if (withdrawalFilter !== 'all') {
+        if (withdrawalFilter === 'approved') {
+          if (!['approved', 'processing', 'completed', 'success', 'paid'].includes(st)) return false;
+        } else if (st !== withdrawalFilter) {
+          return false;
+        }
+      }
 
       if (withdrawalSearch.trim()) {
         const q = withdrawalSearch.trim().toLowerCase();
@@ -151,18 +225,30 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
   // FULL-PAGE REQUEST DETAIL VIEW
   // -------------------------------------------------------------
   if (detailWithdrawal) {
-    const isPending = detailWithdrawal.status === 'pending';
+    const detailNormId = formatWithdrawalId(detailWithdrawal.requestId || detailWithdrawal.id);
+    const detailStatusMeta = getWithdrawalStatusMeta(detailWithdrawal.status, detailWithdrawal.payoutStatus);
+    const isPending = detailStatusMeta.isPending;
+    const isThisInFlight = inFlightActionId === detailNormId || inFlightActionId === formatWithdrawalId(detailWithdrawal.id);
+    const isAnyInFlight = inFlightActionId !== null;
 
     return (
       <div className="space-y-6 max-w-3xl mx-auto animate-in fade-in duration-200">
         {/* Detail Card Container */}
         <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm p-6 sm:p-8 space-y-6">
-          {/* Header Summary (No top nav, No status badge, No bank icon, No ID/Timer/Date metadata) */}
+          {/* Header Summary: Title, Request ID, Current Status & Payout Amount */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-100">
-            <div>
+            <div className="space-y-2">
               <h2 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight leading-tight">
                 Withdrawal Request Details
               </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-xs font-bold text-slate-800 bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200">
+                  {detailNormId}
+                </span>
+                <span className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider ${detailStatusMeta.badgeClass}`}>
+                  {detailStatusMeta.label}
+                </span>
+              </div>
             </div>
 
             {/* Payout Amount Section: Compact, modern, clear contrast */}
@@ -294,10 +380,16 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
               <p className="font-mono font-bold text-xs text-slate-700">
                 {formatDepositTimestamp(detailWithdrawal.timestamp, detailWithdrawal.createdAt, detailWithdrawal.date)}
               </p>
+              {detailWithdrawal.adminActionBy && (
+                <p className="text-[11px] text-slate-500 pt-1">
+                  Processed by <span className="font-semibold text-slate-700">{detailWithdrawal.adminActionBy}</span>
+                  {detailWithdrawal.adminActionAt ? ` • ${formatDepositTimestamp(detailWithdrawal.adminActionAt)}` : ''}
+                </p>
+              )}
             </div>
           </div>
 
-          {/* Action Buttons: Delete record button removed; Close button renamed to Back and styled with 3-color brand gradient */}
+          {/* Action Buttons */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
             <button
               type="button"
@@ -318,46 +410,37 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
                 <button
                   type="button"
                   id="detail-cancel-btn"
-                  onClick={() => {
-                    soundFx.playWrong();
-                    onRejectWithdrawal(detailWithdrawal.id, 'cancelled');
-                    setDetailWithdrawal(prev => prev ? { ...prev, status: 'cancelled' } : null);
-                  }}
-                  className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs border border-slate-200 transition-all cursor-pointer flex items-center gap-1.5 active:scale-95"
+                  disabled={isAnyInFlight}
+                  onClick={() => { void executeWithdrawalAction(detailWithdrawal, 'cancelled'); }}
+                  className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 font-bold text-xs border border-slate-200 transition-all cursor-pointer flex items-center gap-1.5 active:scale-95"
                   title="Cancel withdrawal and refund wallet"
                 >
                   <X className="w-4 h-4" />
-                  <span>Cancel</span>
+                  <span>{isThisInFlight ? 'Processing...' : 'Cancel'}</span>
                 </button>
 
                 <button
                   type="button"
                   id="detail-reject-btn"
-                  onClick={() => {
-                    soundFx.playWrong();
-                    onRejectWithdrawal(detailWithdrawal.id, 'rejected');
-                    setDetailWithdrawal(prev => prev ? { ...prev, status: 'rejected' } : null);
-                  }}
-                  className="px-4 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs border border-rose-200 transition-all cursor-pointer flex items-center gap-1.5 active:scale-95"
+                  disabled={isAnyInFlight}
+                  onClick={() => { void executeWithdrawalAction(detailWithdrawal, 'rejected'); }}
+                  className="px-4 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 disabled:opacity-50 disabled:cursor-not-allowed text-rose-700 font-bold text-xs border border-rose-200 transition-all cursor-pointer flex items-center gap-1.5 active:scale-95"
                   title="Reject withdrawal and refund wallet"
                 >
                   <XCircle className="w-4 h-4" />
-                  <span>Reject</span>
+                  <span>{isThisInFlight ? 'Processing...' : 'Reject'}</span>
                 </button>
 
                 <button
                   type="button"
                   id="detail-approve-btn"
-                  onClick={() => {
-                    soundFx.playCelebration();
-                    onApproveWithdrawal(detailWithdrawal.id);
-                    setDetailWithdrawal(prev => prev ? { ...prev, status: 'approved' } : null);
-                  }}
-                  className="px-5 py-2.5 rounded-xl text-white font-bold text-xs shadow-md hover:opacity-95 active:scale-95 transition-all flex items-center gap-2 cursor-pointer"
+                  disabled={isAnyInFlight}
+                  onClick={() => { void executeWithdrawalAction(detailWithdrawal, 'approved'); }}
+                  className="px-5 py-2.5 rounded-xl text-white font-bold text-xs shadow-md hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 transition-all flex items-center gap-2 cursor-pointer"
                   style={{ background: PRIMARY_GRADIENT }}
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>Approve</span>
+                  <span>{isThisInFlight ? 'Processing...' : 'Approve'}</span>
                 </button>
               </div>
             )}
@@ -484,8 +567,9 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
               {[
                 { key: 'all', label: `All Withdrawals (${withdrawals.length})` },
                 { key: 'pending', label: `Pending (${withdrawals.filter(w => w.status === 'pending').length})` },
-                { key: 'approved', label: `Approved (${withdrawals.filter(w => w.status === 'approved').length})` },
-                { key: 'rejected', label: `Rejected (${withdrawals.filter(w => w.status === 'rejected').length})` }
+                { key: 'approved', label: `Approved (${withdrawals.filter(w => ['approved', 'processing', 'completed', 'success', 'paid'].includes(String(w.status || '').toLowerCase())).length})` },
+                { key: 'rejected', label: `Rejected (${withdrawals.filter(w => w.status === 'rejected').length})` },
+                { key: 'cancelled', label: `Cancelled (${withdrawals.filter(w => w.status === 'cancelled').length})` }
               ].map((pill) => (
                 <button
                   key={pill.key}
@@ -563,14 +647,24 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
                   const globalIdx = (safeWithdrawalPage - 1) * WITHDRAWAL_PAGE_SIZE + pIdx;
                   const displayId = formatWithdrawalId(wth.id, globalIdx + 1);
                   const isSelected = selectedWithdrawalIds.includes(wth.id);
-                  const isPending = wth.status === 'pending';
+                  const statusMeta = getWithdrawalStatusMeta(wth.status, wth.payoutStatus);
+                  const isPending = statusMeta.isPending;
+                  const isRowInFlight = inFlightActionId === displayId;
+                  const isAnyInFlight = inFlightActionId !== null;
 
                   return (
                     <tr 
                       key={wth.id ? `admin-wth-${wth.id}-${globalIdx}` : `admin-wth-${globalIdx}`}
-                      className={`hover:bg-slate-50/70 transition-colors ${isSelected ? 'bg-indigo-50/40' : ''}`}
+                      onClick={() => {
+                        soundFx.playClick();
+                        setDetailWithdrawal(wth);
+                      }}
+                      className={`hover:bg-slate-50/70 transition-colors cursor-pointer ${isSelected ? 'bg-indigo-50/40' : ''}`}
                     >
-                      <td className="py-3.5 px-3 text-center">
+                      <td
+                        className="py-3.5 px-3 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <input
                           type="checkbox"
                           aria-label={`Select withdrawal ${displayId}`}
@@ -593,7 +687,8 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
                       <td className="py-3.5 px-4 font-mono font-bold text-slate-700">
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={(e) => {
+                            e.stopPropagation();
                             soundFx.playClick();
                             setDetailWithdrawal(wth);
                           }}
@@ -634,19 +729,16 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
 
                       {/* Status */}
                       <td className="py-3.5 px-4">
-                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                          wth.status === 'approved'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : (wth.status === 'rejected' || wth.status === 'cancelled')
-                            ? 'bg-rose-100 text-rose-800'
-                            : 'bg-amber-100 text-amber-900'
-                        }`}>
-                          {wth.status}
+                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider whitespace-nowrap ${statusMeta.badgeClass}`}>
+                          {statusMeta.label}
                         </span>
                       </td>
 
                       {/* Actions */}
-                      <td className="py-3.5 px-4 text-right">
+                      <td
+                        className="py-3.5 px-4 text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <div className="flex items-center justify-end gap-1.5">
                           {/* View Detail button */}
                           <button
@@ -661,27 +753,23 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
                             Details
                           </button>
 
-                          {wth.status === 'pending' && (
+                          {isPending && (
                             <>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  soundFx.playCelebration();
-                                  onApproveWithdrawal(wth.id);
-                                }}
-                                className="px-3 py-1.5 rounded-xl text-white font-bold text-xs shadow-xs transition-all hover:opacity-95 active:scale-95 cursor-pointer"
+                                disabled={isAnyInFlight}
+                                onClick={() => { void executeWithdrawalAction(wth, 'approved'); }}
+                                className="px-3 py-1.5 rounded-xl text-white font-bold text-xs shadow-xs transition-all hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 cursor-pointer"
                                 style={{ background: PRIMARY_GRADIENT }}
                               >
-                                Approve
+                                {isRowInFlight ? 'Saving...' : 'Approve'}
                               </button>
                               <button
                                 type="button"
                                 id={`reject-btn-${wth.id}`}
-                                onClick={() => {
-                                  soundFx.playWrong();
-                                  onRejectWithdrawal(wth.id, 'rejected');
-                                }}
-                                className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs border border-rose-200 transition-all cursor-pointer active:scale-95"
+                                disabled={isAnyInFlight}
+                                onClick={() => { void executeWithdrawalAction(wth, 'rejected'); }}
+                                className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 disabled:opacity-50 disabled:cursor-not-allowed text-rose-700 font-bold text-xs border border-rose-200 transition-all cursor-pointer active:scale-95"
                                 title="Reject and refund wallet"
                               >
                                 Reject
@@ -689,11 +777,9 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
                               <button
                                 type="button"
                                 id={`cancel-btn-${wth.id}`}
-                                onClick={() => {
-                                  soundFx.playWrong();
-                                  onRejectWithdrawal(wth.id, 'cancelled');
-                                }}
-                                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs border border-slate-200 transition-all cursor-pointer active:scale-95"
+                                disabled={isAnyInFlight}
+                                onClick={() => { void executeWithdrawalAction(wth, 'cancelled'); }}
+                                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 font-bold text-xs border border-slate-200 transition-all cursor-pointer active:scale-95"
                                 title="Cancel and refund wallet"
                               >
                                 Cancel
@@ -701,7 +787,7 @@ export const WithdrawalApprovalsTab: React.FC<WithdrawalApprovalsTabProps> = ({
                             </>
                           )}
 
-                          {wth.status !== 'pending' && (
+                          {!isPending && (
                             <span className="text-[11px] text-slate-400 italic mr-1">Resolved</span>
                           )}
 

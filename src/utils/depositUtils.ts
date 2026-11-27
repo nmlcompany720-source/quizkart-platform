@@ -159,26 +159,35 @@ export function formatDepositId(rawId: string | number | undefined | null, fallb
 }
 
 /**
+ * Extracts strictly sequential QK-WTH numbers (1001..99999), ignoring legacy random 6-digit IDs and timestamps.
+ */
+export function extractSequentialWithdrawalNumber(rawId?: string | number | null): number {
+  if (rawId === undefined || rawId === null) return 0;
+  const trimmed = String(rawId).trim().toUpperCase();
+  const match = trimmed.match(/^QK-WTH-(\d{4,5})$/);
+  if (!match || !match[1]) return 0;
+  const num = parseInt(match[1], 10);
+  if (!Number.isFinite(num) || num < 1001 || num >= 100000) return 0;
+  return num;
+}
+
+/**
  * Generates the next sequential withdrawal ID in the format "QK-WTH-1001", "QK-WTH-1002", etc.
- * Guarantees zero ID duplication across all users.
+ * Restricts parsing strictly to QK-WTH-1001..99999 so legacy 6-digit IDs (e.g. QK-WTH-765504) never inflate the sequence.
  */
 export function getNextWithdrawalId(existingWithdrawals?: { id?: string }[]): string {
   let highestNum = 1000;
   if (existingWithdrawals && Array.isArray(existingWithdrawals)) {
     for (const wth of existingWithdrawals) {
       if (!wth || !wth.id) continue;
-      const strId = String(wth.id).trim();
-      const match = strId.match(/QK-WTH-(\d+)/i) || strId.match(/WTH-(\d+)/i);
-      if (match && match[1]) {
-        const num = parseInt(match[1], 10);
-        if (!isNaN(num) && num >= 1000 && num < 1000000 && num > highestNum) {
-          highestNum = num;
-        }
+      const num = extractSequentialWithdrawalNumber(wth.id);
+      if (num > highestNum) {
+        highestNum = num;
       }
     }
   }
 
-  // Also inspect global withdrawal ledgers
+  // Also inspect global withdrawal ledgers (strictly sequential 4-5 digit range only)
   try {
     const raw = localStorage.getItem('quizkart_user_withdrawals_permanent') || localStorage.getItem('quizkart_user_withdrawals');
     if (raw) {
@@ -186,19 +195,15 @@ export function getNextWithdrawalId(existingWithdrawals?: { id?: string }[]): st
       if (Array.isArray(parsed)) {
         for (const w of parsed) {
           if (!w || !w.id) continue;
-          const strId = String(w.id).trim();
-          const match = strId.match(/QK-WTH-(\d+)/i) || strId.match(/WTH-(\d+)/i);
-          if (match && match[1]) {
-            const num = parseInt(match[1], 10);
-            if (!isNaN(num) && num >= 1000 && num < 1000000 && num > highestNum) {
-              highestNum = num;
-            }
+          const num = extractSequentialWithdrawalNumber(w.id);
+          if (num > highestNum) {
+            highestNum = num;
           }
         }
       }
     }
     const globalSeq = parseInt(localStorage.getItem('quizkart_global_withdrawal_seq') || '1000', 10);
-    if (!isNaN(globalSeq) && globalSeq > highestNum) {
+    if (!isNaN(globalSeq) && globalSeq >= 1000 && globalSeq < 100000 && globalSeq > highestNum) {
       highestNum = globalSeq;
     }
   } catch {}
@@ -455,4 +460,229 @@ export function getNextTicketId(existingTickets?: { id?: string }[]): string {
 
   return `QK-TK-${nextNum}`;
 }
+
+/**
+ * Parses timestamps in either ISO format, numeric epoch ms, or QuizKart's
+ * "YYYY-MM-DD | hh:mm:ss AM/PM" display format into epoch milliseconds.
+ */
+export function parseTransactionTimeMs(rawTimestamp?: any, createdAt?: any, rawDate?: any): number {
+  const tryParse = (val: any): number => {
+    if (val === null || val === undefined || val === '') return 0;
+    if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+    const str = String(val).trim();
+    if (!str) return 0;
+    const match = str.match(/^(\d{4})-(\d{2})-(\d{2})\s*\|\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$/i);
+    if (match) {
+      const year = parseInt(match[1], 10);
+      const month = parseInt(match[2], 10) - 1;
+      const day = parseInt(match[3], 10);
+      let hours = parseInt(match[4], 10);
+      const minutes = parseInt(match[5], 10);
+      const seconds = parseInt(match[6] || '0', 10);
+      const ampm = match[7].toUpperCase();
+      if (ampm === 'PM' && hours < 12) hours += 12;
+      if (ampm === 'AM' && hours === 12) hours = 0;
+      const d = new Date(year, month, day, hours, minutes, seconds);
+      return isNaN(d.getTime()) ? 0 : d.getTime();
+    }
+    const d = new Date(str);
+    return isNaN(d.getTime()) ? 0 : d.getTime();
+  };
+
+  return tryParse(createdAt) || tryParse(rawTimestamp) || tryParse(rawDate) || 0;
+}
+
+/**
+ * Merges two SupportTicket lists by ticket ID, preserving the freshest status,
+ * attachment proof, metadata, and the union of all chat messages across devices.
+ */
+export function mergeSupportTicketsList<T extends {
+  id: string;
+  createdAt?: number;
+  updatedAt?: string;
+  adminReply?: string;
+  adminRepliedAt?: number;
+  adminName?: string;
+  userReadAdminReply?: boolean;
+  screenshotUrl?: string;
+  imageUrls?: string[];
+  status?: string;
+  messages?: Array<{ id: string; sender: 'user' | 'admin'; senderName?: string; message: string; timestamp: number }>;
+}>(
+  localList: T[],
+  remoteList: T[],
+  isDeletedFn?: (id: string) => boolean
+): T[] {
+  const toMs = (val: any): number => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (!val) return 0;
+    const parsed = new Date(String(val)).getTime();
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+
+  const getTicketVersionMs = (t: T): number => {
+    const msgTimes = Array.isArray(t.messages) ? t.messages.map((m) => toMs(m?.timestamp)) : [];
+    return Math.max(
+      toMs(t.updatedAt),
+      toMs(t.adminRepliedAt),
+      toMs(t.createdAt),
+      ...msgTimes
+    );
+  };
+
+  const mergePair = (a: T, b: T): T => {
+    const aMs = getTicketVersionMs(a);
+    const bMs = getTicketVersionMs(b);
+    const newer = bMs >= aMs ? b : a;
+    const older = bMs >= aMs ? a : b;
+
+    // Union chat messages by id + sender + timestamp + message so zero replies are lost
+    const msgMap = new Map<string, any>();
+    const addMsgs = (list?: any[]) => {
+      if (!Array.isArray(list)) return;
+      for (const m of list) {
+        if (!m || !m.message) continue;
+        const key = m.id || `${m.sender}:${m.timestamp}:${String(m.message).slice(0, 40)}`;
+        if (!msgMap.has(key)) {
+          msgMap.set(key, m);
+        }
+      }
+    };
+    addMsgs(older.messages);
+    addMsgs(newer.messages);
+    const mergedMessages = Array.from(msgMap.values()).sort(
+      (x, y) => toMs(x.timestamp) - toMs(y.timestamp)
+    );
+
+    const imageUrls = Array.isArray(newer.imageUrls) && newer.imageUrls.length > 0
+      ? newer.imageUrls
+      : older.imageUrls;
+    const screenshotUrl = newer.screenshotUrl || older.screenshotUrl || (imageUrls && imageUrls[0]) || undefined;
+
+    return {
+      ...older,
+      ...newer,
+      screenshotUrl,
+      ...(imageUrls ? { imageUrls } : {}),
+      adminReply: newer.adminReply || older.adminReply,
+      adminRepliedAt: Math.max(toMs(newer.adminRepliedAt), toMs(older.adminRepliedAt)) || undefined,
+      adminName: newer.adminName || older.adminName,
+      userReadAdminReply: newer.adminRepliedAt && older.adminRepliedAt && newer.adminRepliedAt > older.adminRepliedAt
+        ? Boolean(newer.userReadAdminReply)
+        : Boolean(newer.userReadAdminReply || older.userReadAdminReply),
+      ...(mergedMessages.length > 0 ? { messages: mergedMessages } : {})
+    };
+  };
+
+  const map = new Map<string, T>();
+  const ingest = (list: T[]) => {
+    if (!Array.isArray(list)) return;
+    for (const t of list) {
+      if (!t || !t.id) continue;
+      if (isDeletedFn && isDeletedFn(t.id)) continue;
+      const existing = map.get(t.id);
+      map.set(t.id, existing ? mergePair(existing, t) : t);
+    }
+  };
+
+  ingest(localList);
+  ingest(remoteList);
+
+  return Array.from(map.values()).sort(
+    (a, b) => toMs(b.createdAt) - toMs(a.createdAt)
+  );
+}
+
+export interface WithdrawalStatusMeta {
+  normalizedStatus: 'pending' | 'approved' | 'processing' | 'completed' | 'rejected' | 'cancelled';
+  label: string;
+  badgeClass: string;
+  isPending: boolean;
+  isProcessingApproved: boolean;
+  isCompletedSuccess: boolean;
+  isRejectedOrCancelled: boolean;
+}
+
+/**
+ * Authoritative withdrawal status display mapping shared across Admin Panel & User screens:
+ * - 'approved' | 'completed' | 'success' | 'paid' -> 'SUCCESS' (light green bg / dark green text)
+ * - 'processing' (standalone internal gateway stage) -> 'PROCESSING'
+ * - 'rejected' -> 'REJECTED' (red)
+ * - 'cancelled' -> 'CANCELLED' (neutral grey)
+ * - 'pending' -> 'PENDING' (yellow)
+ */
+export function getWithdrawalStatusMeta(
+  status?: string,
+  payoutStatus?: string
+): WithdrawalStatusMeta {
+  const st = String(status || 'pending').trim().toLowerCase();
+  const paySt = String(payoutStatus || '').trim().toLowerCase();
+
+  if (
+    st === 'approved' ||
+    st === 'completed' ||
+    st === 'success' ||
+    st === 'paid' ||
+    paySt === 'completed' ||
+    paySt === 'success' ||
+    paySt === 'paid'
+  ) {
+    return {
+      normalizedStatus: 'completed',
+      label: 'SUCCESS',
+      badgeClass: 'bg-emerald-100 text-emerald-800 border border-emerald-200',
+      isPending: false,
+      isProcessingApproved: false,
+      isCompletedSuccess: true,
+      isRejectedOrCancelled: false
+    };
+  }
+
+  if (st === 'processing') {
+    return {
+      normalizedStatus: 'processing',
+      label: 'PROCESSING',
+      badgeClass: 'bg-blue-100 text-blue-800 border border-blue-200',
+      isPending: false,
+      isProcessingApproved: true,
+      isCompletedSuccess: false,
+      isRejectedOrCancelled: false
+    };
+  }
+
+  if (st === 'rejected') {
+    return {
+      normalizedStatus: 'rejected',
+      label: 'REJECTED',
+      badgeClass: 'bg-rose-100 text-rose-800 border border-rose-200',
+      isPending: false,
+      isProcessingApproved: false,
+      isCompletedSuccess: false,
+      isRejectedOrCancelled: true
+    };
+  }
+
+  if (st === 'cancelled') {
+    return {
+      normalizedStatus: 'cancelled',
+      label: 'CANCELLED',
+      badgeClass: 'bg-slate-100 text-slate-700 border border-slate-200',
+      isPending: false,
+      isProcessingApproved: false,
+      isCompletedSuccess: false,
+      isRejectedOrCancelled: true
+    };
+  }
+
+  return {
+    normalizedStatus: 'pending',
+    label: 'PENDING',
+    badgeClass: 'bg-amber-100 text-amber-900 border border-amber-200',
+    isPending: true,
+    isProcessingApproved: false,
+    isCompletedSuccess: false,
+    isRejectedOrCancelled: false
+  };
+}
+
 

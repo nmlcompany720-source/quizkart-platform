@@ -572,12 +572,29 @@ class QuizKartContestBackendService {
 
     const rankedActiveEntries = rankActiveEntries(activeEntriesOnly, poolCalculation);
     rankedActiveEntries.forEach(re => {
-      let idx = contestList.findIndex(e => e.entryId === re.entryId && e.ownerUid === re.ownerUid);
-      if (idx < 0) idx = contestList.findIndex(e => e.entryId === re.entryId);
+      const idx = contestList.findIndex(e => e.entryId === re.entryId && e.ownerUid === re.ownerUid);
       if (idx >= 0) {
         const prevEntry = contestList[idx];
         contestList[idx] = {
           ...re,
+          ...(prevEntry.isSubmitted
+            ? {
+                isSubmitted: true,
+                score: prevEntry.score,
+                rawScore: prevEntry.rawScore,
+                totalQuestions: prevEntry.totalQuestions,
+                correctCount: prevEntry.correctCount,
+                wrongCount: prevEntry.wrongCount,
+                accuracy: prevEntry.accuracy,
+                quizId: prevEntry.quizId,
+                attemptId: prevEntry.attemptId,
+                timeTakenSeconds: prevEntry.timeTakenSeconds,
+                answers: prevEntry.answers,
+                submittedAt: prevEntry.submittedAt,
+                submittedTimestampMs: prevEntry.submittedTimestampMs,
+                securityBreached: prevEntry.securityBreached
+              }
+            : {}),
           ...(prevEntry.settlementStatus === 'settled'
             ? {
                 settlementStatus: 'settled' as const,
@@ -666,7 +683,7 @@ class QuizKartContestBackendService {
       if (!incoming || !incoming.entryId) return;
       if (incoming.contestId === contestId) {
         const key = getEntryKey(incoming);
-        // Fallback match by entryId when local entry shares the same owner
+        // Match strictly by composite key (entryId + ownerUid)
         const local = existingMap.get(key) || existingList.find(e => e.entryId === incoming.entryId && e.ownerUid === incoming.ownerUid);
         let merged: ContestEntry = { ...incoming };
 
@@ -674,8 +691,8 @@ class QuizKartContestBackendService {
           cloudHasSettledEntry = true;
         }
 
-        // If local entry is already submitted, preserve submission if incoming snapshot is unsubmitted
-        if (local && local.isSubmitted && !incoming.isSubmitted) {
+        // Preserve immutable submitted score and metrics once submitted for this entryId + ownerUid
+        if (local && local.isSubmitted) {
           merged = {
             ...incoming,
             isSubmitted: true,
@@ -684,13 +701,16 @@ class QuizKartContestBackendService {
             totalQuestions: local.totalQuestions,
             correctCount: local.correctCount,
             wrongCount: local.wrongCount,
+            accuracy: local.accuracy,
+            quizId: local.quizId || incoming.quizId,
+            attemptId: local.attemptId || incoming.attemptId,
             timeTakenSeconds: local.timeTakenSeconds,
             answers: local.answers || incoming.answers,
             submittedAt: local.submittedAt || incoming.submittedAt,
             submittedTimestampMs: local.submittedTimestampMs || incoming.submittedTimestampMs,
-            rank: local.rank || incoming.rank,
-            projectedPrizeRupees: local.projectedPrizeRupees || incoming.projectedPrizeRupees,
-            projectedPrizePaise: local.projectedPrizePaise || incoming.projectedPrizePaise,
+            rank: (incoming.isSubmitted && incoming.rank) ? incoming.rank : (local.rank || incoming.rank),
+            projectedPrizeRupees: (incoming.isSubmitted && incoming.projectedPrizeRupees !== undefined) ? incoming.projectedPrizeRupees : (local.projectedPrizeRupees ?? incoming.projectedPrizeRupees),
+            projectedPrizePaise: (incoming.isSubmitted && incoming.projectedPrizePaise !== undefined) ? incoming.projectedPrizePaise : (local.projectedPrizePaise ?? incoming.projectedPrizePaise),
             securityBreached: local.securityBreached !== undefined ? local.securityBreached : incoming.securityBreached
           };
         }
@@ -756,7 +776,13 @@ class QuizKartContestBackendService {
 
     byOwner.forEach((userEntries) => {
       if (userEntries.length > 1) {
-        userEntries.sort((a, b) => (b.entrySequenceNumber || 0) - (a.entrySequenceNumber || 0));
+        userEntries.sort((a, b) => {
+          const seqDiff = (b.entrySequenceNumber || 0) - (a.entrySequenceNumber || 0);
+          if (seqDiff !== 0) return seqDiff;
+          const tsDiff = (b.joinedTimestampMs || 0) - (a.joinedTimestampMs || 0);
+          if (tsDiff !== 0) return tsDiff;
+          return String(b.entryId || '').localeCompare(String(a.entryId || ''));
+        });
         // Keep the first (latest) as active; mark previous ones as replaced
         for (let i = 1; i < userEntries.length; i++) {
           const old = userEntries[i];
@@ -797,10 +823,38 @@ class QuizKartContestBackendService {
         if (cached.avatarUrl !== undefined) entry.avatarUrl = cached.avatarUrl;
       }
       const list = this.entriesStore.get(contestId) || [];
-      let existingIdx = list.findIndex(e => e.entryId === entry.entryId && e.ownerUid === entry.ownerUid);
-      if (existingIdx < 0) existingIdx = list.findIndex(e => e.entryId === entry.entryId);
+      const existingIdx = list.findIndex(e => e.entryId === entry.entryId && e.ownerUid === entry.ownerUid);
       if (existingIdx >= 0) {
-        list[existingIdx] = entry;
+        const prev = list[existingIdx];
+        if (prev.isSubmitted) {
+          list[existingIdx] = {
+            ...entry,
+            isSubmitted: true,
+            score: prev.score,
+            rawScore: prev.rawScore,
+            totalQuestions: prev.totalQuestions,
+            correctCount: prev.correctCount,
+            wrongCount: prev.wrongCount,
+            accuracy: prev.accuracy,
+            quizId: prev.quizId || entry.quizId,
+            attemptId: prev.attemptId || entry.attemptId,
+            timeTakenSeconds: prev.timeTakenSeconds,
+            answers: prev.answers || entry.answers,
+            submittedAt: prev.submittedAt || entry.submittedAt,
+            submittedTimestampMs: prev.submittedTimestampMs || entry.submittedTimestampMs,
+            securityBreached: prev.securityBreached !== undefined ? prev.securityBreached : entry.securityBreached,
+            ...(prev.settlementStatus === 'settled' && entry.settlementStatus !== 'settled'
+              ? {
+                  settlementStatus: 'settled' as const,
+                  settledPrizePaise: prev.settledPrizePaise,
+                  settledPrizeRupees: prev.settledPrizeRupees,
+                  settledAt: prev.settledAt
+                }
+              : {})
+          };
+        } else {
+          list[existingIdx] = entry;
+        }
       } else {
         list.push(entry);
       }
@@ -922,6 +976,12 @@ class QuizKartContestBackendService {
     const isRejoin = existingActiveIndex >= 0;
     let replacedEntry: ContestEntry | null = null;
 
+    // Sync sequence counter above existing stored entries for this contest
+    const maxExistingSeq = contestList.reduce((mx, e) => Math.max(mx, e.entrySequenceNumber || 0), 0);
+    if ((this.entrySequenceCounter.get(contestId) || 0) < maxExistingSeq) {
+      this.entrySequenceCounter.set(contestId, maxExistingSeq);
+    }
+
     // Generate new unique sequential entry ID
     const { entryId, sequenceNumber } = this.generateNextEntryId(contestId);
 
@@ -1010,9 +1070,9 @@ class QuizKartContestBackendService {
     // Recalculate ranks among active entries
     const rankedActiveEntries = rankActiveEntries(activeEntriesOnly, poolCalculation);
 
-    // Update contestList with newly ranked active entries
+    // Update contestList with newly ranked active entries using strict composite (entryId + ownerUid) matching
     rankedActiveEntries.forEach(re => {
-      const idx = contestList.findIndex(e => e.entryId === re.entryId);
+      const idx = contestList.findIndex(e => e.entryId === re.entryId && e.ownerUid === re.ownerUid);
       if (idx >= 0) {
         contestList[idx] = re;
       }
@@ -1020,7 +1080,7 @@ class QuizKartContestBackendService {
     this.entriesStore.set(contestId, contestList);
     this.persistStore(contestId);
 
-    const refreshedNewEntry = contestList.find(e => e.entryId === entryId) || newEntry;
+    const refreshedNewEntry = contestList.find(e => e.entryId === entryId && e.ownerUid === ownerUid) || newEntry;
 
     return {
       success: true,
@@ -1052,11 +1112,14 @@ class QuizKartContestBackendService {
     timeTakenSeconds: number;
     securityBreached?: boolean;
     securityBreachReason?: string;
+    quizId?: string;
+    attemptId?: string;
   }): {
     success: boolean;
+    alreadySubmitted?: boolean;
     error?: string;
     entry?: ContestEntry;
-    scoreResult?: { score: number; rawScore: number; correctCount: number; wrongCount: number };
+    scoreResult?: { score: number; rawScore: number; correctCount: number; wrongCount: number; accuracy?: number };
     poolCalculation?: ContestPoolCalculation;
     rankedEntries?: ContestEntry[];
     leaderboard?: LeaderboardEntry[];
@@ -1068,22 +1131,24 @@ class QuizKartContestBackendService {
       answers,
       questions,
       timeTakenSeconds,
-      securityBreached = false
+      securityBreached = false,
+      quizId,
+      attemptId
     } = params;
 
     const contestList = this.entriesStore.get(contestId) || [];
-    const entryIndex = contestList.findIndex(e => e.entryId === entryId);
+    // Strict composite lookup (entryId + ownerUid) prevents multi-device ENTRY-001 collisions
+    let entryIndex = contestList.findIndex(e => e.entryId === entryId && e.ownerUid === ownerUid);
 
     if (entryIndex < 0) {
+      const foreignEntry = contestList.find(e => e.entryId === entryId);
+      if (foreignEntry) {
+        return { success: false, error: 'Unauthorized: Entry does not belong to ownerUid.' };
+      }
       return { success: false, error: `Entry ${entryId} not found.` };
     }
 
     const targetEntry = contestList[entryIndex];
-
-    // SECURITY CHECK: Verify ownership
-    if (targetEntry.ownerUid !== ownerUid) {
-      return { success: false, error: 'Unauthorized: Entry does not belong to ownerUid.' };
-    }
 
     // REQUIREMENT 5: Only latest active entry can receive a rank or participate
     if (!targetEntry.isActive || !targetEntry.isValid || targetEntry.status !== 'active') {
@@ -1093,8 +1158,36 @@ class QuizKartContestBackendService {
       };
     }
 
+    // SCORE IMMUTABILITY GUARD: Once an entry is submitted, reject duplicate mutations and return immutable score
+    if (targetEntry.isSubmitted) {
+      const existingActive = contestList.filter(e => e.isActive && e.isValid && e.status === 'active');
+      const poolCalc = calculateContestPool(existingActive.length, targetEntry.entryFeePaise);
+      poolCalc.contestId = contestId;
+      const rankedActive = rankActiveEntries(existingActive, poolCalc);
+      const leaderboard = mapEntriesToLeaderboard(rankedActive, ownerUid);
+      return {
+        success: true,
+        alreadySubmitted: true,
+        entry: targetEntry,
+        scoreResult: {
+          score: targetEntry.score || 0,
+          rawScore: targetEntry.rawScore || 0,
+          correctCount: targetEntry.correctCount || 0,
+          wrongCount: targetEntry.wrongCount || 0,
+          accuracy: targetEntry.accuracy || 0
+        },
+        poolCalculation: poolCalc,
+        rankedEntries: rankedActive,
+        leaderboard
+      };
+    }
+
     // TRUSTED BACKEND SCORE CALCULATION
     const scoreResult = calculateTrustedScore(answers, questions, securityBreached);
+    const totalAttempted = scoreResult.correctCount + scoreResult.wrongCount;
+    const accuracy = (!securityBreached && totalAttempted > 0)
+      ? Math.round((scoreResult.correctCount / totalAttempted) * 100)
+      : 0;
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -1108,8 +1201,11 @@ class QuizKartContestBackendService {
       totalQuestions: scoreResult.totalQuestions,
       correctCount: scoreResult.correctCount,
       wrongCount: scoreResult.wrongCount,
+      accuracy,
+      quizId: quizId || targetEntry.quizId || contestId,
+      attemptId: attemptId || targetEntry.attemptId,
       timeTakenSeconds: Math.max(0, Math.round(timeTakenSeconds)),
-      answers,
+      answers: { ...answers },
       securityBreached
     };
 
@@ -1122,9 +1218,9 @@ class QuizKartContestBackendService {
 
     const rankedActiveEntries = rankActiveEntries(activeEntriesOnly, poolCalculation);
 
-    // Save back updated ranks to store
+    // Save back updated ranks to store using composite (entryId + ownerUid)
     rankedActiveEntries.forEach(re => {
-      const idx = contestList.findIndex(e => e.entryId === re.entryId);
+      const idx = contestList.findIndex(e => e.entryId === re.entryId && e.ownerUid === re.ownerUid);
       if (idx >= 0) {
         contestList[idx] = re;
       }
@@ -1139,7 +1235,7 @@ class QuizKartContestBackendService {
     return {
       success: true,
       entry: finalSubmittedEntry,
-      scoreResult,
+      scoreResult: { ...scoreResult, accuracy },
       poolCalculation,
       rankedEntries: rankedActiveEntries,
       leaderboard
@@ -1212,7 +1308,7 @@ class QuizKartContestBackendService {
         entry.paymentVerified !== false
       );
 
-      const entryIdx = contestList.findIndex(e => e.entryId === entry.entryId);
+      const entryIdx = contestList.findIndex(e => e.entryId === entry.entryId && e.ownerUid === entry.ownerUid);
 
       if (isWinner) {
         const prizePaise = entry.projectedPrizePaise || 0;
@@ -1316,7 +1412,7 @@ class QuizKartContestBackendService {
     return payoutLedgers.map(p => ({
       ownerUid: p.ownerUid,
       entryId: p.entryId,
-      rank: (list.find(e => e.entryId === p.entryId)?.rank) || 1,
+      rank: (list.find(e => e.entryId === p.entryId && e.ownerUid === p.ownerUid)?.rank) || 1,
       prizeRupees: p.amountRupees
     }));
   }
@@ -1345,10 +1441,10 @@ class QuizKartContestBackendService {
     this.persistStore(contestId);
   }
 
-  public submitEntryQuiz(contestId: string, entryId: string, result: { score: number; timeTakenSeconds: number }): void {
+  public submitEntryQuiz(contestId: string, entryId: string, result: { score: number; timeTakenSeconds: number }, ownerUid?: string): void {
     const list = this.entriesStore.get(contestId) || [];
-    const idx = list.findIndex(e => e.entryId === entryId);
-    if (idx >= 0) {
+    const idx = list.findIndex(e => e.entryId === entryId && (!ownerUid || e.ownerUid === ownerUid));
+    if (idx >= 0 && !list[idx].isSubmitted) {
       list[idx] = {
         ...list[idx],
         isSubmitted: true,
@@ -1526,12 +1622,21 @@ class QuizKartContestBackendService {
     withdrawalsList?: WithdrawalRequest[],
     userProfileTotalWon?: number,
     walletBalance?: number,
-    quizAttemptsList?: QuizAttemptResult[]
+    quizAttemptsList?: QuizAttemptResult[],
+    options?: {
+      excludeWithdrawalIds?: string[];
+      ignoreLocalStorage?: boolean;
+      settledContestEntries?: ContestEntry[];
+      financialLedgers?: FinancialLedgerRecord[];
+      entryFeesSpentOnWinnings?: number;
+    }
   ): {
     settledWinnings: number;
     completedWithdrawals: number;
     activeWithdrawalHolds: number;
     withdrawableBalance: number;
+    totalWalletBalance: number;
+    depositedNonWithdrawableBalance: number;
     settledPrizesCount: number;
   } {
     const cleanUid = (ownerUid || '').trim();
@@ -1540,6 +1645,7 @@ class QuizKartContestBackendService {
     const emailSanitizedUnderscore = cleanEmail ? cleanEmail.replace(/[^a-zA-Z0-9]/g, '_') : '';
     const emailDerivedUid = emailSanitizedUnderscore ? `usr-${emailSanitizedUnderscore}` : '';
     const emailDocUid = cleanEmail ? cleanEmail.replace(/[^a-zA-Z0-9_-]/g, '_') : '';
+    const ignoreLocal = Boolean(options?.ignoreLocalStorage);
 
     const belongsToTargetUser = (recordUidRaw?: string, recordEmailRaw?: string): boolean => {
       const recEmail = (recordEmailRaw || '').trim().toLowerCase();
@@ -1587,8 +1693,11 @@ class QuizKartContestBackendService {
       if (cleanContestId) countedContestKeys.add(cleanContestId);
     };
 
-    // 1. Authoritative Financial Ledgers from memory and persistent store (type === 'PRIZE_PAYOUT' only; ENTRY_FEE / REFUND / deposits excluded)
-    const ledgers = this.getFinancialLedgers();
+    // 1. Authoritative Financial Ledgers from memory, passed options, and persistent store (type === 'PRIZE_PAYOUT' only; ENTRY_FEE / REFUND / deposits excluded)
+    const ledgers = [
+      ...this.getFinancialLedgers(),
+      ...(Array.isArray(options?.financialLedgers) ? options!.financialLedgers! : [])
+    ];
     ledgers.forEach(rec => {
       if (!rec || rec.type !== 'PRIZE_PAYOUT') return;
       const statusUpper = String(rec.status || '').trim().toUpperCase();
@@ -1600,12 +1709,19 @@ class QuizKartContestBackendService {
       }
     });
 
-    // 2. Authoritative Settled Contest Entries
+    // 2. Authoritative Settled Contest Entries (local memory store + optional cloud settled entries)
     this.settledContests.forEach(contestId => {
       const entries = this.entriesStore.get(contestId) || [];
       entries.forEach(e => {
         if (!e || e.isDemo || (e.ownerUid || '').startsWith('demo-') || (e.ownerUid || '').startsWith('seed-')) return;
-        if (e.settlementStatus === 'settled' && (e.settledPrizeRupees || 0) > 0) {
+        if (
+          e.isValid !== false &&
+          e.isActive !== false &&
+          e.isSubmitted !== false &&
+          !e.securityBreached &&
+          e.settlementStatus === 'settled' &&
+          (e.settledPrizeRupees || 0) > 0
+        ) {
           if (belongsToTargetUser(e.ownerUid, e.userEmail)) {
             const prizeKey = `SETTLED_${contestId}_ENTRY_${e.entryId}`;
             registerPayout(prizeKey, Number(e.settledPrizeRupees) || 0, contestId, e.entryId);
@@ -1614,26 +1730,48 @@ class QuizKartContestBackendService {
       });
     });
 
-    // 3. Authoritative Settled Quiz Attempts (passed from Firestore state and/or email-isolated localStorage cache)
+    if (Array.isArray(options?.settledContestEntries)) {
+      options!.settledContestEntries!.forEach(e => {
+        if (!e || e.isDemo || (e.ownerUid || '').startsWith('demo-') || (e.ownerUid || '').startsWith('seed-')) return;
+        if (
+          e.isValid !== false &&
+          e.isActive !== false &&
+          e.isSubmitted !== false &&
+          !e.securityBreached &&
+          e.settlementStatus === 'settled' &&
+          (e.settledPrizeRupees || 0) > 0
+        ) {
+          if (belongsToTargetUser(e.ownerUid, e.userEmail)) {
+            const cId = e.contestId || 'CLOUD_CONTEST';
+            const prizeKey = `SETTLED_${cId}_ENTRY_${e.entryId || e.ownerUid}`;
+            registerPayout(prizeKey, Number(e.settledPrizeRupees) || 0, e.contestId, e.entryId);
+          }
+        }
+      });
+    }
+
+    // 3. Authoritative Settled Quiz Attempts (passed from Firestore state and, unless ignoreLocalStorage is true, email-isolated localStorage cache)
     const combinedAttempts: any[] = Array.isArray(quizAttemptsList) ? [...quizAttemptsList] : [];
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const rawByEmail = cleanEmail ? localStorage.getItem(`quizkart_user_quiz_attempts_${cleanEmail}`) : null;
-        const rawAttempts = localStorage.getItem('quizkart_user_quiz_attempts');
-        [rawByEmail, rawAttempts].forEach((raw) => {
-          if (!raw) return;
-          try {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) {
-              combinedAttempts.push(...parsed);
-            }
-          } catch {}
-        });
-      }
-    } catch {}
+    if (!ignoreLocal) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          const rawByEmail = cleanEmail ? localStorage.getItem(`quizkart_user_quiz_attempts_${cleanEmail}`) : null;
+          const rawAttempts = localStorage.getItem('quizkart_user_quiz_attempts');
+          [rawByEmail, rawAttempts].forEach((raw) => {
+            if (!raw) return;
+            try {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) {
+                combinedAttempts.push(...parsed);
+              }
+            } catch {}
+          });
+        }
+      } catch {}
+    }
 
     combinedAttempts.forEach((att: any) => {
-      if (!att || att.isDemo || att.rewardType === 'product') return;
+      if (!att || att.isDemo || att.isPractice || att.securityBreached || att.rewardType === 'product') return;
       if (att.settlementStatus !== 'settled') return;
 
       // Never count provisional prizes; only finalized settled payout amount
@@ -1656,7 +1794,7 @@ class QuizKartContestBackendService {
 
     // Check user profile for authoritative settled totalWonAmount (captures historical settled payouts from Firestore profile)
     let profileWon = userProfileTotalWon !== undefined ? Math.max(0, Number(userProfileTotalWon) || 0) : 0;
-    if (userProfileTotalWon === undefined && typeof localStorage !== 'undefined') {
+    if (!ignoreLocal && userProfileTotalWon === undefined && typeof localStorage !== 'undefined') {
       try {
         const pRaw = localStorage.getItem('quizkart_user_profile');
         if (pRaw) {
@@ -1679,72 +1817,120 @@ class QuizKartContestBackendService {
       const raw = String(w?.requestId || w?.id || '').trim();
       return raw.replace(/^WTH-(\d+)$/i, 'QK-WTH-$1').toUpperCase();
     };
+    const normRawId = (idVal: any): string =>
+      String(idVal || '').trim().replace(/^WTH-(\d+)$/i, 'QK-WTH-$1').toUpperCase();
+
+    const excludedKeys = new Set<string>();
+    (options?.excludeWithdrawalIds || []).forEach((idVal) => {
+      const trimmed = String(idVal || '').trim().toUpperCase();
+      const normalized = normRawId(idVal);
+      if (trimmed) excludedKeys.add(trimmed);
+      if (normalized) excludedKeys.add(normalized);
+    });
+
+    const isExcludedWithdrawal = (w: any): boolean => {
+      if (excludedKeys.size === 0) return false;
+      const candidates = [w?.id, w?.requestId, w?.firestoreDocId];
+      return candidates.some((c) => {
+        const t = String(c || '').trim().toUpperCase();
+        const n = normRawId(c);
+        return (t && excludedKeys.has(t)) || (n && excludedKeys.has(n));
+      });
+    };
+
+    const normStatus = (stRaw: unknown): string => String(stRaw || 'pending').trim().toLowerCase();
+    const isBuggedSeedWithdrawal = (w: any): boolean => {
+      if (!w) return false;
+      const key = normWithdrawalKey(w);
+      return (
+        key === 'QK-WTH-1001' &&
+        Number(w.amount) === 250 &&
+        (String(w.timestamp || '').includes('2026-09-20') || String(w.date || '').includes('2026-09-20'))
+      );
+    };
 
     const dedupWithdrawals = new Map<string, WithdrawalRequest>();
     (withdrawalsList || []).forEach(w => {
-      if (!w || (!w.id && !w.requestId)) return;
+      if (!w || (!w.id && !w.requestId) || isBuggedSeedWithdrawal(w) || isExcludedWithdrawal(w)) return;
+      if ((w as any).isDeleted || normStatus(w.status) === 'deleted') return;
       const k = normWithdrawalKey(w);
       if (k) dedupWithdrawals.set(k, w);
     });
 
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const localSources = [
-          cleanEmail ? localStorage.getItem(`quizkart_user_withdrawals_permanent_${cleanEmail}`) : null,
-          localStorage.getItem('quizkart_user_withdrawals_permanent'),
-          localStorage.getItem('quizkart_admin_withdrawals')
-        ];
-        localSources.forEach((raw) => {
-          if (!raw) return;
-          try {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) {
-              parsed.forEach((w: any) => {
-                if (!w || (!w.id && !w.requestId)) return;
-                const k = normWithdrawalKey(w);
-                if (!k) return;
-                const existing = dedupWithdrawals.get(k);
-                if (!existing) {
-                  dedupWithdrawals.set(k, w);
-                } else if (existing.status === 'pending' && w.status && w.status !== 'pending') {
-                  // Never let a stale local pending copy mask a resolved status from another local cache
-                  dedupWithdrawals.set(k, w);
-                }
-              });
-            }
-          } catch {}
-        });
-      }
-    } catch {}
+    if (!ignoreLocal) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          const localSources = [
+            cleanEmail ? localStorage.getItem(`quizkart_user_withdrawals_permanent_${cleanEmail}`) : null,
+            localStorage.getItem('quizkart_user_withdrawals_permanent'),
+            localStorage.getItem('quizkart_admin_withdrawals')
+          ];
+          localSources.forEach((raw) => {
+            if (!raw) return;
+            try {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) {
+                parsed.forEach((w: any) => {
+                  if (!w || (!w.id && !w.requestId) || isBuggedSeedWithdrawal(w) || isExcludedWithdrawal(w)) return;
+                  if ((w as any).isDeleted || normStatus(w.status) === 'deleted') return;
+                  const k = normWithdrawalKey(w);
+                  if (!k) return;
+                  const existing = dedupWithdrawals.get(k);
+                  const existingSt = existing ? normStatus(existing.status) : '';
+                  const incomingSt = normStatus(w.status);
+                  if (!existing) {
+                    dedupWithdrawals.set(k, w);
+                  } else if ((existingSt === 'pending' || existingSt === 'processing') && incomingSt && incomingSt !== 'pending' && incomingSt !== 'processing') {
+                    // Never let a stale local pending copy mask a resolved status from another local cache
+                    dedupWithdrawals.set(k, w);
+                  }
+                });
+              }
+            } catch {}
+          });
+        }
+      } catch {}
+    }
 
     dedupWithdrawals.forEach(w => {
       if (!belongsToTargetUser(w.ownerUid || w.userId, w.userEmail || w.email)) return;
 
       const amt = Math.max(0, Number(w.amount) || 0);
-      if (w.status === 'approved') {
+      const st = normStatus(w.status);
+      if (st === 'approved' || st === 'completed' || st === 'success' || st === 'paid') {
         completedWithdrawals += amt;
-      } else if (w.status === 'pending') {
+      } else if (st === 'pending' || st === 'processing') {
         activeWithdrawalHolds += amt;
       }
       // 'rejected' and 'cancelled' holds are released
     });
 
-    const rawWithdrawable = Math.max(0, settledWinnings - completedWithdrawals - activeWithdrawalHolds);
-    const withdrawableBalance =
-      walletBalance !== undefined && Number.isFinite(Number(walletBalance))
-        ? Math.min(Math.max(0, Number(walletBalance)), rawWithdrawable)
-        : rawWithdrawable;
+    const entryFeesSpentOnWinnings = Math.max(0, Number(options?.entryFeesSpentOnWinnings) || 0);
+    const rawWithdrawable = Math.max(
+      0,
+      settledWinnings - entryFeesSpentOnWinnings - completedWithdrawals - activeWithdrawalHolds
+    );
+    const hasFiniteWallet = walletBalance !== undefined && Number.isFinite(Number(walletBalance));
+    const totalWalletBalance = hasFiniteWallet ? Math.max(0, Number(walletBalance)) : rawWithdrawable;
+    const withdrawableBalance = hasFiniteWallet
+      ? Math.min(totalWalletBalance, rawWithdrawable)
+      : rawWithdrawable;
+    const depositedNonWithdrawableBalance = hasFiniteWallet
+      ? Math.max(0, totalWalletBalance - withdrawableBalance)
+      : 0;
 
     return {
       settledWinnings,
       completedWithdrawals,
       activeWithdrawalHolds,
       withdrawableBalance,
+      totalWalletBalance,
+      depositedNonWithdrawableBalance,
       settledPrizesCount: Math.max(countedPrizes.size, settledWinnings > 0 ? 1 : 0)
     };
   }
 
-  public readonly MINIMUM_WITHDRAWAL_RUPEES = 10;
+  public readonly MINIMUM_WITHDRAWAL_RUPEES = 100;
   public readonly MAXIMUM_WITHDRAWAL_RUPEES = 5000;
 
   /**
@@ -1758,7 +1944,14 @@ class QuizKartContestBackendService {
     withdrawalsList?: WithdrawalRequest[],
     userProfileTotalWon?: number,
     walletBalance?: number,
-    quizAttemptsList?: QuizAttemptResult[]
+    quizAttemptsList?: QuizAttemptResult[],
+    options?: {
+      excludeWithdrawalIds?: string[];
+      ignoreLocalStorage?: boolean;
+      settledContestEntries?: ContestEntry[];
+      financialLedgers?: FinancialLedgerRecord[];
+      entryFeesSpentOnWinnings?: number;
+    }
   ): {
     success: boolean;
     error?: string;
@@ -1772,13 +1965,16 @@ class QuizKartContestBackendService {
       withdrawalsList,
       userProfileTotalWon,
       walletBalance,
-      quizAttemptsList
+      quizAttemptsList,
+      options
     );
 
     if (isNaN(amt) || amt <= 0) {
       return {
         success: false,
-        error: 'Please enter a valid withdrawal amount.',
+        error: balanceInfo.withdrawableBalance < this.MINIMUM_WITHDRAWAL_RUPEES
+          ? `Minimum ₹${this.MINIMUM_WITHDRAWAL_RUPEES} eligible winnings are required to withdraw.`
+          : 'Please enter a valid withdrawal amount.',
         withdrawableBalance: balanceInfo.withdrawableBalance,
         settledWinnings: balanceInfo.settledWinnings
       };
@@ -1803,12 +1999,14 @@ class QuizKartContestBackendService {
     }
 
     // Duplicate ID idempotency check
-    const reqId = (withdrawal.id || withdrawal.requestId || '').trim().toUpperCase();
-    if (reqId && Array.isArray(withdrawalsList)) {
+    const reqId = (withdrawal.id || withdrawal.requestId || '').trim().toUpperCase().replace(/^WTH-(\d+)$/i, 'QK-WTH-$1');
+    const excludedSet = new Set((options?.excludeWithdrawalIds || []).map((id) => String(id || '').trim().toUpperCase().replace(/^WTH-(\d+)$/i, 'QK-WTH-$1')));
+    if (reqId && !excludedSet.has(reqId) && Array.isArray(withdrawalsList)) {
       const duplicate = withdrawalsList.some((w) => {
         if (!w) return false;
-        const wId = (w.id || w.requestId || '').trim().toUpperCase();
-        return wId === reqId && (w.walletDeducted || w.status === 'pending' || w.status === 'approved');
+        const wId = (w.id || w.requestId || '').trim().toUpperCase().replace(/^WTH-(\d+)$/i, 'QK-WTH-$1');
+        const st = String(w.status || 'pending').trim().toLowerCase();
+        return wId === reqId && (w.walletDeducted || st === 'pending' || st === 'processing' || st === 'approved' || st === 'completed' || st === 'success' || st === 'paid');
       });
       if (duplicate) {
         return {
@@ -1830,7 +2028,16 @@ class QuizKartContestBackendService {
       };
     }
 
-    // Rules: Deposited funds cannot be withdrawn; only settled winnings are withdrawable
+    // Rules: Deposited funds cannot be withdrawn; eligible winnings must meet ₹100 minimum
+    if (balanceInfo.withdrawableBalance < this.MINIMUM_WITHDRAWAL_RUPEES) {
+      return {
+        success: false,
+        error: `Minimum ₹${this.MINIMUM_WITHDRAWAL_RUPEES} eligible winnings are required to withdraw.`,
+        withdrawableBalance: balanceInfo.withdrawableBalance,
+        settledWinnings: balanceInfo.settledWinnings
+      };
+    }
+
     if (amt > balanceInfo.withdrawableBalance) {
       return {
         success: false,
@@ -1953,7 +2160,10 @@ class QuizKartContestBackendService {
         updatedWithdrawal: {
           ...withdrawal,
           status: 'approved',
+          payoutStatus: 'completed',
           walletDeducted: withdrawal.walletDeducted ?? true,
+          approvedAt: nowIso,
+          completedAt: nowIso,
           updatedAt: nowIso
         }
       };
@@ -1970,7 +2180,9 @@ class QuizKartContestBackendService {
       updatedWithdrawal: {
         ...withdrawal,
         status: nextStatus,
+        payoutStatus: 'refunded',
         walletRefunded: shouldRefund ? true : Boolean(withdrawal.walletRefunded),
+        ...(nextStatus === 'cancelled' ? { cancelledAt: nowIso } : { rejectedAt: nowIso }),
         updatedAt: nowIso
       }
     };
@@ -2001,7 +2213,13 @@ class QuizKartContestBackendService {
       };
     }
 
-    if (withdrawal.status === 'approved') {
+    if (
+      withdrawal.status === 'approved' ||
+      withdrawal.status === 'processing' ||
+      withdrawal.status === 'completed' ||
+      withdrawal.status === 'success' ||
+      withdrawal.status === 'paid'
+    ) {
       return {
         changed: false,
         action: 'preserved_completed',

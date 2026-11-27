@@ -8,20 +8,24 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
-  Loader2,
-  AlertCircle,
-  RefreshCw
+  Loader2
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { DepositRequest, WithdrawalRequest, UserProfile } from '../types';
 import { soundFx } from '../utils/audio';
-import { formatDepositId, formatWithdrawalId, formatDepositTimestamp } from '../utils/depositUtils';
+import {
+  formatDepositId,
+  formatWithdrawalId,
+  formatDepositTimestamp,
+  parseTransactionTimeMs,
+  getWithdrawalStatusMeta
+} from '../utils/depositUtils';
 import {
   auth,
-  fetchDepositsFromFirestore,
   subscribeToDepositsFromFirestore,
-  fetchWithdrawalsFromFirestore,
-  subscribeToWithdrawalsFromFirestore
+  subscribeToWithdrawalsFromFirestore,
+  clearFirestoreQuotaExceeded,
+  clearWithdrawalsRestCache
 } from '../firebase';
 
 interface TransactionHistoryPageProps {
@@ -40,11 +44,16 @@ type DateFilterOption = 'all' | 'today' | 'yesterday' | '7days' | '30days' | 'cu
 
 export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
   userProfile,
-  deposits = [],
-  withdrawals = [],
+  deposits: depositsProp,
+  withdrawals: withdrawalsProp,
   initialTab = 'deposits',
   onBack
 }) => {
+  const hasParentDepositsFeed = depositsProp !== undefined;
+  const hasParentWithdrawalsFeed = withdrawalsProp !== undefined;
+  const deposits = depositsProp ?? [];
+  const withdrawals = withdrawalsProp ?? [];
+
   const [activeTab, setActiveTab] = useState<'deposits' | 'withdrawals'>(initialTab);
   const [currentPage, setCurrentPage] = useState<number>(1);
 
@@ -77,20 +86,10 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
     };
   }, []);
 
-  // Helper to parse item date
+  // Helper to parse item date across ISO strings, epoch ms, and "YYYY-MM-DD | hh:mm:ss AM/PM"
   const getItemDate = (item: { timestamp?: any; createdAt?: any; date?: any }): Date | null => {
-    const val = item.timestamp || item.createdAt || item.date;
-    if (!val) return null;
-    if (typeof val === 'number') return new Date(val);
-    if (typeof val === 'string') {
-      const d = new Date(val);
-      if (!isNaN(d.getTime())) return d;
-      const parts = val.split('|');
-      if (parts.length > 0) {
-        const d2 = new Date(parts[0].trim());
-        if (!isNaN(d2.getTime())) return d2;
-      }
-    }
+    const ms = parseTransactionTimeMs(item.timestamp, item.createdAt, item.date);
+    if (ms > 0) return new Date(ms);
     return null;
   };
 
@@ -130,7 +129,6 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
     auth.currentUser ? `${auth.currentUser.uid}:${(auth.currentUser.email || '').toLowerCase()}` : 'anon'
   );
   const [authUid, setAuthUid] = useState<string>(() => auth.currentUser?.uid || '');
-  const [retrySyncTick, setRetrySyncTick] = useState<number>(0);
 
   useEffect(() => {
     try {
@@ -143,19 +141,26 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
     }
   }, []);
 
-  // Filter user's specific deposits and withdrawals strictly by logged-in user's exact Email Address
+  // Filter user's specific deposits and withdrawals strictly by logged-in user's exact Email Address & candidate UIDs
   const currentUserEmail = (userProfile.email || auth.currentUser?.email || '').trim().toLowerCase();
-  const currentUid = authUid || userProfile.uid || userProfile.id || '';
+  const candidateUids = useMemo(() => {
+    const raw = [authUid, userProfile.uid, userProfile.id, userProfile.customUserId]
+      .filter(Boolean)
+      .map((v) => String(v).trim());
+    return Array.from(new Set(raw));
+  }, [authUid, userProfile.uid, userProfile.id, userProfile.customUserId]);
+  const candidateUidsKey = candidateUids.join(',');
+  const currentUid = candidateUids[0] || '';
 
-  // Direct Firestore real-time synchronization for current user's deposit and withdrawal history
+  // Direct Firestore real-time synchronization only when parent App.tsx feed isn't already active
   const [cloudUserDeposits, setCloudUserDeposits] = useState<DepositRequest[]>([]);
   const [cloudUserWithdrawals, setCloudUserWithdrawals] = useState<WithdrawalRequest[]>([]);
-  const [hasLoadedCloudWithdrawals, setHasLoadedCloudWithdrawals] = useState<boolean>(false);
-  const [isWithdrawalsLoading, setIsWithdrawalsLoading] = useState<boolean>(true);
+  const [hasLoadedCloudWithdrawals, setHasLoadedCloudWithdrawals] = useState<boolean>(hasParentWithdrawalsFeed);
+  const [isWithdrawalsLoading, setIsWithdrawalsLoading] = useState<boolean>(!hasParentWithdrawalsFeed);
   const [withdrawalsSyncError, setWithdrawalsSyncError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!currentUserEmail && !currentUid) {
+    if (!currentUserEmail && candidateUids.length === 0) {
       setCloudUserDeposits([]);
       setCloudUserWithdrawals([]);
       setHasLoadedCloudWithdrawals(false);
@@ -164,71 +169,88 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
       return;
     }
 
+    // When App.tsx passes live deposits & withdrawals props, avoid attaching duplicate Firestore subscriptions
+    if (hasParentDepositsFeed && hasParentWithdrawalsFeed) {
+      setHasLoadedCloudWithdrawals(true);
+      setIsWithdrawalsLoading(false);
+      setWithdrawalsSyncError(null);
+      return;
+    }
+
     let isActive = true;
-    setIsWithdrawalsLoading(true);
+    setIsWithdrawalsLoading(!hasParentWithdrawalsFeed);
     setWithdrawalsSyncError(null);
 
-    fetchDepositsFromFirestore(currentUid, currentUserEmail)
-      .then((items) => {
-        if (isActive && items && items.length > 0) {
-          setCloudUserDeposits(items);
-        }
-      })
-      .catch(() => {});
+    const handleOnlineReconnect = () => {
+      if (!isActive) return;
+      clearFirestoreQuotaExceeded();
+      clearWithdrawalsRestCache();
+      setWithdrawalsSyncError(null);
+    };
 
-    const unsubDeps = subscribeToDepositsFromFirestore(
-      (items) => {
-        if (isActive && items) {
-          setCloudUserDeposits(items);
-        }
-      },
-      currentUid,
-      currentUserEmail
-    );
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnlineReconnect);
+    }
 
-    fetchWithdrawalsFromFirestore(currentUid, currentUserEmail)
-      .then((items) => {
-        if (!isActive) return;
-        setCloudUserWithdrawals(items || []);
-        setHasLoadedCloudWithdrawals(true);
-        setIsWithdrawalsLoading(false);
-      })
-      .catch((err) => {
-        if (!isActive) return;
-        setIsWithdrawalsLoading(false);
-        setWithdrawalsSyncError(err?.message || 'Unable to sync withdrawal history from Firestore.');
-      });
+    const unsubDeps = hasParentDepositsFeed
+      ? () => {}
+      : subscribeToDepositsFromFirestore(
+          (items) => {
+            if (isActive && items) {
+              setCloudUserDeposits(items);
+            }
+          },
+          candidateUids,
+          currentUserEmail
+        );
 
-    const unsubWths = subscribeToWithdrawalsFromFirestore(
-      (items) => {
-        if (!isActive) return;
-        setCloudUserWithdrawals(items || []);
-        setHasLoadedCloudWithdrawals(true);
-        setWithdrawalsSyncError(null);
-        setIsWithdrawalsLoading(false);
-      },
-      currentUid,
-      currentUserEmail,
-      (err: any) => {
-        if (!isActive) return;
-        setIsWithdrawalsLoading(false);
-        setWithdrawalsSyncError(err?.message || 'Real-time withdrawal sync interrupted.');
-      }
-    );
+    const unsubWths = hasParentWithdrawalsFeed
+      ? () => {}
+      : subscribeToWithdrawalsFromFirestore(
+          (items) => {
+            if (!isActive) return;
+            setCloudUserWithdrawals(items || []);
+            setHasLoadedCloudWithdrawals(true);
+            setWithdrawalsSyncError(null);
+            setIsWithdrawalsLoading(false);
+          },
+          candidateUids,
+          currentUserEmail,
+          (err: any) => {
+            if (!isActive) return;
+            setIsWithdrawalsLoading(false);
+            const msg = err?.message || 'Real-time withdrawal listener reconnecting.';
+            console.warn('[WithdrawalsSync] Listener transient warning:', msg);
+            setWithdrawalsSyncError(msg);
+          }
+        );
 
     return () => {
       isActive = false;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnlineReconnect);
+      }
       unsubDeps();
       unsubWths();
     };
-  }, [currentUserEmail, currentUid, authSessionKey, retrySyncTick]);
+  }, [currentUserEmail, candidateUidsKey, authSessionKey, hasParentDepositsFeed, hasParentWithdrawalsFeed]);
 
   const rawUserDeposits = useMemo(() => {
+    const matchesAnyUid = (ownerUid?: string, userId?: string) => {
+      const stripUsr = (v: string) => v.replace(/^usr-/, '');
+      const o = String(ownerUid || '').trim();
+      const u = String(userId || '').trim();
+      return candidateUids.some((cid) => {
+        const sc = stripUsr(cid);
+        return (o && (o === cid || stripUsr(o) === sc)) || (u && (u === cid || stripUsr(u) === sc));
+      });
+    };
+
     const belongsToCurrentUser = (d: DepositRequest) => {
       if (!d) return false;
       const dEmail = (d.userEmail || d.email || '').trim().toLowerCase();
       if (dEmail && currentUserEmail && dEmail !== currentUserEmail) return false;
-      if (currentUid && (d.ownerUid === currentUid || d.userId === currentUid)) return true;
+      if (matchesAnyUid(d.ownerUid, d.userId)) return true;
       if (!currentUserEmail || !dEmail) return false;
       return dEmail === currentUserEmail;
     };
@@ -236,7 +258,9 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
     // 1. Read permanent user audit log filtered strictly to current user's email
     let permanentList: DepositRequest[] = [];
     try {
-      const savedByEmail = localStorage.getItem(`quizkart_user_deposits_permanent_${currentUserEmail}`);
+      const savedByEmail = currentUserEmail
+        ? localStorage.getItem(`quizkart_user_deposits_permanent_${currentUserEmail}`)
+        : null;
       const savedGlobal = localStorage.getItem('quizkart_user_deposits_permanent');
       const combinedRaw: DepositRequest[] = [
         ...(savedByEmail ? JSON.parse(savedByEmail) : []),
@@ -309,11 +333,11 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
         timestamp: formatDepositTimestamp(d.timestamp, (d as any).createdAt, (d as any).date)
       }))
       .sort((a, b) => {
-        const timeA = new Date(a.createdAt || a.timestamp || 0).getTime();
-        const timeB = new Date(b.createdAt || b.timestamp || 0).getTime();
+        const timeA = parseTransactionTimeMs(a.timestamp, (a as any).createdAt, (a as any).date);
+        const timeB = parseTransactionTimeMs(b.timestamp, (b as any).createdAt, (b as any).date);
         return timeB - timeA;
       });
-  }, [deposits, cloudUserDeposits, currentUserEmail, currentUid, syncTick]);
+  }, [deposits, cloudUserDeposits, currentUserEmail, candidateUidsKey, syncTick]);
 
   const rawUserWithdrawals = useMemo(() => {
     const isBuggedDemoWithdrawal = (w: WithdrawalRequest) => {
@@ -328,12 +352,22 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
       return false;
     };
 
+    const matchesAnyUid = (ownerUid?: string, userId?: string) => {
+      const stripUsr = (v: string) => v.replace(/^usr-/, '');
+      const o = String(ownerUid || '').trim();
+      const u = String(userId || '').trim();
+      return candidateUids.some((cid) => {
+        const sc = stripUsr(cid);
+        return (o && (o === cid || stripUsr(o) === sc)) || (u && (u === cid || stripUsr(u) === sc));
+      });
+    };
+
     const belongsToCurrentUser = (w: WithdrawalRequest) => {
       if (!w || isBuggedDemoWithdrawal(w)) return false;
       const wEmail = (w.userEmail || w.email || '').trim().toLowerCase();
       // Strict cross-user isolation: never allow records with another email
       if (wEmail && currentUserEmail && wEmail !== currentUserEmail) return false;
-      if (currentUid && (w.ownerUid === currentUid || w.userId === currentUid)) return true;
+      if (matchesAnyUid(w.ownerUid, w.userId)) return true;
       if (!currentUserEmail || !wEmail) return false;
       return wEmail === currentUserEmail;
     };
@@ -436,11 +470,11 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
         timestamp: formatDepositTimestamp(w.timestamp, (w as any).createdAt, (w as any).date)
       }))
       .sort((a, b) => {
-        const timeA = new Date(a.createdAt || a.timestamp || 0).getTime();
-        const timeB = new Date(b.createdAt || b.timestamp || 0).getTime();
+        const timeA = parseTransactionTimeMs(a.timestamp, (a as any).createdAt, (a as any).date);
+        const timeB = parseTransactionTimeMs(b.timestamp, (b as any).createdAt, (b as any).date);
         return timeB - timeA;
       });
-  }, [withdrawals, cloudUserWithdrawals, hasLoadedCloudWithdrawals, withdrawalsSyncError, currentUserEmail, currentUid, syncTick]);
+  }, [withdrawals, cloudUserWithdrawals, hasLoadedCloudWithdrawals, withdrawalsSyncError, currentUserEmail, candidateUidsKey, syncTick]);
 
   // Permanently sync merged user transactions isolated by email & reconcile active pending lock
   useEffect(() => {
@@ -688,31 +722,34 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
                 return (
                   <div
                     key={dep.id ? `dep-card-${dep.id}-${actualIdx}` : `dep-card-${actualIdx}`}
-                    className="p-4 rounded-2xl border border-slate-200 bg-white hover:bg-white hover:border-slate-300 transition-all flex items-center justify-between gap-4"
+                    className="p-3.5 sm:p-4 rounded-2xl border border-slate-200 bg-white hover:bg-white hover:border-slate-300 transition-all flex items-center justify-between gap-2.5 sm:gap-4"
                     style={{ backgroundColor: '#FFFFFF' }}
                   >
                     {/* Left: Amount ONLY alongside Request ID, and static timestamp directly beneath */}
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2.5">
-                        <span className="text-base font-black text-emerald-600" style={{ color: '#16A34A' }}>
+                    <div className="space-y-1.5 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span
+                          className="text-sm sm:text-base font-black text-emerald-600 whitespace-nowrap shrink-0 leading-none"
+                          style={{ color: '#16A34A' }}
+                        >
                           + ₹{dep.amount}
                         </span>
                         <span
-                          className="font-mono text-xs font-bold text-black bg-white px-2 py-0.5 rounded-md border border-slate-200"
+                          className="font-mono text-[11px] sm:text-xs font-bold text-black bg-white px-2 py-0.5 rounded-md border border-slate-200 whitespace-nowrap shrink-0 leading-tight"
                           style={{ backgroundColor: '#FFFFFF', color: '#000000' }}
                         >
                           {requestId}
                         </span>
                       </div>
                       {/* Immutable static timestamp without countdown or timers */}
-                      <div className="text-[11px] text-slate-500 font-mono tracking-wide">
+                      <div className="text-[11px] text-slate-500 font-mono tracking-wide whitespace-nowrap truncate">
                         {timestamp}
                       </div>
                     </div>
 
                     {/* Right: Solid Static Status Badge (NO animation, pulsing, or blinking) */}
                     <div className="shrink-0">
-                      <span className={`px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider select-none ${
+                      <span className={`inline-flex items-center px-2.5 sm:px-3 py-1 rounded-full text-[10px] sm:text-[11px] font-black uppercase tracking-wider whitespace-nowrap select-none ${
                         isSuccess
                           ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
                           : (isRejected || isCancelled)
@@ -735,23 +772,6 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
             )
           ) : (
             <div className="space-y-3">
-              {withdrawalsSyncError && (
-                <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-3">
-                  <div className="flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                    <span>Unable to refresh live status from Firestore.</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setRetrySyncTick((prev) => prev + 1)}
-                    className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 text-rose-700 font-bold text-[11px] hover:bg-rose-100 transition-colors cursor-pointer flex items-center gap-1 shrink-0"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    <span>Retry</span>
-                  </button>
-                </div>
-              )}
-
               {isWithdrawalsLoading && paginatedList.length === 0 ? (
                 <div
                   className="py-16 text-center text-xs font-semibold text-slate-500 border border-dashed border-slate-200 rounded-2xl bg-white flex flex-col items-center justify-center gap-2"
@@ -765,46 +785,40 @@ export const TransactionHistoryPage: React.FC<TransactionHistoryPageProps> = ({
                   const actualIdx = startIndex + idx;
                   const requestId = formatWithdrawalId(wth.id, actualIdx + 1);
                   const timestamp = formatDepositTimestamp(wth.timestamp, (wth as any).createdAt, (wth as any).date);
-                  const normalizedStatus = String(wth.status || 'pending').toLowerCase();
-                  const isSuccess = normalizedStatus === 'approved';
-                  const isRejected = normalizedStatus === 'rejected';
-                  const isCancelled = normalizedStatus === 'cancelled';
+                  const statusMeta = getWithdrawalStatusMeta(wth.status, wth.payoutStatus);
 
                   return (
                     <div
                       key={wth.id ? `wth-card-${wth.id}-${actualIdx}` : `wth-card-${actualIdx}`}
-                      className="p-4 rounded-2xl border border-slate-200 bg-white hover:bg-white hover:border-slate-300 transition-all flex items-center justify-between gap-4"
+                      className="p-3.5 sm:p-4 rounded-2xl border border-slate-200 bg-white hover:bg-white hover:border-slate-300 transition-all flex items-center justify-between gap-2.5 sm:gap-4"
                       style={{ backgroundColor: '#FFFFFF' }}
                     >
-                      {/* Left: Amount ONLY alongside Request ID, and static timestamp directly beneath */}
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex items-center gap-2.5">
-                          <span className="text-base font-black text-rose-600" style={{ color: '#DC2626' }}>
+                      {/* Left: Amount alongside Request ID, and static timestamp directly beneath (matches Deposit card dimensions) */}
+                      <div className="space-y-1.5 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span
+                            className="text-sm sm:text-base font-black text-rose-600 whitespace-nowrap shrink-0 leading-none"
+                            style={{ color: '#DC2626' }}
+                          >
                             - ₹{wth.amount}
                           </span>
                           <span
-                            className="font-mono text-xs font-bold text-black bg-white px-2 py-0.5 rounded-md border border-slate-200"
+                            className="font-mono text-[11px] sm:text-xs font-bold text-black bg-white px-2 py-0.5 rounded-md border border-slate-200 whitespace-nowrap shrink-0 leading-tight"
                             style={{ backgroundColor: '#FFFFFF', color: '#000000' }}
                           >
                             {requestId}
                           </span>
                         </div>
                         {/* Immutable static timestamp without countdown or timers */}
-                        <div className="text-[11px] text-slate-500 font-mono tracking-wide">
+                        <div className="text-[11px] text-slate-500 font-mono tracking-wide whitespace-nowrap truncate">
                           {timestamp}
                         </div>
                       </div>
 
-                      {/* Right: Solid Static Status Badge (NO animation, pulsing, or blinking) */}
-                      <div className="shrink-0">
-                        <span className={`px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider select-none ${
-                          isSuccess
-                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                            : (isRejected || isCancelled)
-                            ? 'bg-rose-100 text-rose-800 border border-rose-200'
-                            : 'bg-amber-100 text-amber-900 border border-amber-200'
-                        }`}>
-                          {isSuccess ? 'SUCCESS' : isRejected ? 'REJECTED' : isCancelled ? 'CANCELLED' : 'PENDING'}
+                      {/* Right: Solid Static Status Badge vertically & horizontally aligned (matches Deposit badge design) */}
+                      <div className="shrink-0 flex items-center">
+                        <span className={`inline-flex items-center justify-center px-2.5 sm:px-3 py-1 rounded-full text-[10px] sm:text-[11px] font-black uppercase tracking-wider whitespace-nowrap select-none ${statusMeta.badgeClass}`}>
+                          {statusMeta.label}
                         </span>
                       </div>
                     </div>

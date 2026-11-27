@@ -49,12 +49,15 @@ import { BannerSlider } from './components/BannerSlider';
 import { soundFx } from './utils/audio';
 import { 
   auth,
+  adminAuth,
   AUTHORIZED_ADMIN_EMAIL,
+  isFirebaseVerifiedAdmin,
   subscribeToAuth, 
   signInWithGoogle, 
   logOutUser, 
   syncUserProfile, 
   fetchUserProfile, 
+  fetchUserProfileWithStatus,
   subscribeToUserProfileFromFirestore,
   fetchQuestionsFromFirestore, 
   fetchLeaderboardFromFirestore, 
@@ -75,7 +78,6 @@ import {
   subscribeToWithdrawalsFromFirestore,
   fetchDepositQrFromFirestore,
   subscribeToUserQuizAttempts,
-  fetchQuizTimerFromFirestore,
   subscribeToQuizTimer,
   saveQuizTimerToFirestore,
   fetchBannerSlidesFromFirestore,
@@ -95,10 +97,12 @@ import {
   fetchAllContestEntriesFromFirestore,
   saveFinancialLedgerToFirestore,
   creditWalletForSettlement,
+  creditWalletForSettlementWithStatus,
   updateQuizAttemptPrizeInFirestore,
   syncUserNameAcrossContestEntriesInFirestore,
   fetchUserQuizAttemptsFromFirestore,
-  saveLeaderboardEntryToFirestore
+  saveLeaderboardEntryToFirestore,
+  allocateGlobalSequentialSecurityIncidentId
 } from './firebase';
 
 import { 
@@ -110,13 +114,13 @@ import {
 } from './backend/contestEngine';
 import { 
   getNextDepositId, 
-  getNextWithdrawalId, 
   formatDepositId, 
   formatWithdrawalId, 
   formatDepositTimestamp, 
   getCurrentFormattedTimestamp,
   getDeletedDepositIds,
-  getDeletedWithdrawalIds
+  getDeletedWithdrawalIds,
+  parseTransactionTimeMs
 } from './utils/depositUtils';
 import { parseTargetTimestamp, getCountdown } from './utils/timerUtils';
 import { calculateDynamicPool } from './utils/poolUtils';
@@ -349,6 +353,19 @@ export default function App() {
 
   const deletingContestIdsRef = useRef<Set<string>>(new Set());
   const recentlySavedContestsRef = useRef<Map<string, number>>(new Map());
+  const lastSavedContestSigRef = useRef<Map<string, string>>(new Map());
+
+  const saveContestIfChanged = useCallback((contest?: ActiveContest | null) => {
+    if (!contest || !contest.id || isFirestoreQuotaExceeded()) return;
+    const sig = `${contest.id}|${contest.status}|${contest.activatedAt || ''}|${contest.endTime || ''}`;
+    if (lastSavedContestSigRef.current.get(contest.id) === sig) return;
+    lastSavedContestSigRef.current.set(contest.id, sig);
+    saveContestToFirestore(contest).catch(() => {
+      if (lastSavedContestSigRef.current.get(contest.id) === sig) {
+        lastSavedContestSigRef.current.delete(contest.id);
+      }
+    });
+  }, []);
 
   // Persistent active contest pointer: only real active contests
   const [activeContestId, setActiveContestId] = useState<string | null>(() => {
@@ -409,6 +426,9 @@ export default function App() {
     return nonDeleted[0] || null;
   }, [contests, activeContestId]);
 
+  const settlementTxInFlightRef = useRef<number>(0);
+  const settlementDisbInFlightKeysRef = useRef<Set<string>>(new Set());
+
   // Authoritative, Idempotent Winner Settlement for Wallet Credits & Total Won
   const settleAndDisburseContest = useCallback((contestId: string) => {
     if (!contestId) return;
@@ -430,7 +450,7 @@ export default function App() {
         disbursements = payoutLedgers.map(p => ({
           ownerUid: p.ownerUid,
           entryId: p.entryId,
-          rank: (allEntries.find(e => e.entryId === p.entryId)?.rank) || 1,
+          rank: (allEntries.find(e => e.entryId === p.entryId && e.ownerUid === p.ownerUid)?.rank) || 1,
           prizeRupees: p.amountRupees
         }));
       }
@@ -444,7 +464,6 @@ export default function App() {
         }
       })();
 
-      const currentUid = auth.currentUser?.uid || currentProfile?.uid || currentProfile?.id || currentProfile?.customUserId;
       const currentEmail = (currentProfile?.email || auth.currentUser?.email || '').trim().toLowerCase();
       const userEmailOwnerUid = currentEmail ? `usr-${currentEmail.replace(/[^a-zA-Z0-9]/g, '_')}` : '';
 
@@ -460,13 +479,18 @@ export default function App() {
       // 1. Process winning disbursements
       if (disbursements && disbursements.length > 0) {
         for (const disb of disbursements) {
-          const isUser = 
-            disb.ownerUid === currentProfile?.uid || 
-            disb.ownerUid === currentProfile?.id || 
+          if (!disb || disb.prizeRupees <= 0) continue;
+          const matchingEntry = allEntries.find(
+            (e) => (disb.entryId && e.entryId === disb.entryId) || e.ownerUid === disb.ownerUid
+          );
+          const isUser =
+            disb.ownerUid === currentProfile?.uid ||
+            disb.ownerUid === currentProfile?.id ||
             disb.ownerUid === currentProfile?.customUserId ||
             disb.ownerUid === auth.currentUser?.uid ||
             (userEmailOwnerUid && disb.ownerUid === userEmailOwnerUid) ||
             (currentEmail && disb.ownerUid.replace(/^usr-/, '').toLowerCase() === currentEmail.replace(/[^a-zA-Z0-9_-]/g, '_')) ||
+            (currentEmail && matchingEntry?.userEmail && matchingEntry.userEmail.trim().toLowerCase() === currentEmail) ||
             attemptsToCheck.some((att: any) => att && (
               (att.entryId && att.entryId === disb.entryId) ||
               (att.ownerUid && att.ownerUid === disb.ownerUid) ||
@@ -474,49 +498,95 @@ export default function App() {
               (userEmailOwnerUid && att.ownerUid === userEmailOwnerUid)
             ));
 
-          if (isUser && disb.prizeRupees > 0) {
-            // Strict Idempotency Guard: prevent duplicate wallet crediting locally
+          if (isUser) {
+            // Strict Idempotency Guard: prevent duplicate local or Firestore wallet crediting
             const creditLedgerKey = `quizkart_settlement_wallet_credited_${contestId}_${disb.entryId || disb.ownerUid}`;
+            if (settlementDisbInFlightKeysRef.current.has(creditLedgerKey)) {
+              continue;
+            }
             const alreadyCreditedLocally = localStorage.getItem(creditLedgerKey) === 'true';
 
-            setUserProfile(prev => {
-              const currentWon = Number(prev.totalWonAmount) || 0;
-              const currentBal = Number(prev.walletBalance) || 0;
-              // If already credited locally AND wallet already contains at least this prize, do not double-add
-              if (alreadyCreditedLocally && currentWon >= disb.prizeRupees) {
-                return prev;
-              }
+            settlementDisbInFlightKeysRef.current.add(creditLedgerKey);
+            settlementTxInFlightRef.current += 1;
 
-              try {
-                localStorage.setItem(creditLedgerKey, 'true');
-              } catch {}
+            if (!alreadyCreditedLocally) {
+              setUserProfile(prev => {
+                const currentWon = Number(prev.totalWonAmount) || 0;
+                const currentBal = Number(prev.walletBalance) || 0;
+                const nowIso = new Date().toISOString();
 
-              const newBal = currentBal + disb.prizeRupees;
-              const newWon = currentWon + disb.prizeRupees;
-              const updated = {
-                ...prev,
-                walletBalance: newBal,
-                totalWonAmount: newWon
-              };
-              try {
-                localStorage.setItem('quizkart_user_profile', JSON.stringify(updated));
-              } catch {}
-              syncUserProfile(updated).catch(() => {});
+                try {
+                  localStorage.setItem(creditLedgerKey, 'true');
+                } catch {}
 
-              if (typeof window !== 'undefined') {
-                window.dispatchEvent(new Event('quizkart_profile_updated'));
-                window.dispatchEvent(new CustomEvent('quizkart_wallet_updated', { 
-                  detail: { contestId, addedAmount: disb.prizeRupees } 
-                }));
-              }
-              return updated;
-            });
+                const newBal = currentBal + disb.prizeRupees;
+                const newWon = currentWon + disb.prizeRupees;
+                const updated = {
+                  ...prev,
+                  walletBalance: newBal,
+                  totalWonAmount: newWon,
+                  updatedAt: nowIso
+                };
+                // Suppress redundant auto-sync write while authoritative creditWalletForSettlementWithStatus runs
+                lastCloudSyncedUpdatedAtRef.current = nowIso;
+                lastSyncedProfileDigestRef.current = buildProfileSyncDigest(updated);
+                try {
+                  localStorage.setItem('quizkart_user_profile', JSON.stringify(updated));
+                } catch {}
 
-            // Idempotent wallet credit in Firestore
-            creditWalletForSettlement(disb.ownerUid, disb.prizeRupees, contestId, currentProfile?.id, currentEmail).catch(() => {});
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new Event('quizkart_profile_updated'));
+                  window.dispatchEvent(new CustomEvent('quizkart_wallet_updated', {
+                    detail: { contestId, addedAmount: disb.prizeRupees }
+                  }));
+                }
+                return updated;
+              });
+            }
+
+            // Atomic idempotent wallet credit in Firestore (no competing syncUserProfile)
+            creditWalletForSettlementWithStatus(disb.ownerUid, disb.prizeRupees, contestId, currentProfile?.id, currentEmail)
+              .then((res) => {
+                try {
+                  localStorage.setItem(creditLedgerKey, 'true');
+                } catch {}
+                if ((res.credited || res.alreadyCredited) && res.walletBalance !== undefined) {
+                  const syncIso = new Date().toISOString();
+                  setUserProfile((prev) => {
+                    const nextWon = res.totalWonAmount !== undefined
+                      ? Math.max(Number(prev.totalWonAmount) || 0, Number(res.totalWonAmount))
+                      : Number(prev.totalWonAmount) || 0;
+                    const nextBal = Math.max(0, Number(res.walletBalance));
+                    if (Number(prev.walletBalance) === nextBal && Number(prev.totalWonAmount) === nextWon) {
+                      return prev;
+                    }
+                    const reconciled = {
+                      ...prev,
+                      walletBalance: nextBal,
+                      totalWonAmount: nextWon,
+                      updatedAt: syncIso
+                    };
+                    lastCloudSyncedUpdatedAtRef.current = syncIso;
+                    lastSyncedProfileDigestRef.current = buildProfileSyncDigest(reconciled);
+                    try {
+                      localStorage.setItem('quizkart_user_profile', JSON.stringify(reconciled));
+                    } catch {}
+                    return reconciled;
+                  });
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                settlementTxInFlightRef.current = Math.max(0, settlementTxInFlightRef.current - 1);
+                settlementDisbInFlightKeysRef.current.delete(creditLedgerKey);
+              });
 
             // Sync attempt prize to Firestore for winner using contestId, ownerUid and entryId
             updateQuizAttemptPrizeInFirestore(contestId, disb.ownerUid, disb.prizeRupees, disb.rank, disb.entryId, currentProfile?.id, currentEmail).catch(() => {});
+          } else if (!disb.ownerUid.startsWith('demo-') && !disb.ownerUid.startsWith('seed-')) {
+            // Credit winner in Firestore even when Admin settles or deletes contest from another session
+            creditWalletForSettlement(disb.ownerUid, disb.prizeRupees, contestId, disb.entryId, matchingEntry?.userEmail).catch(() => {});
+            updateQuizAttemptPrizeInFirestore(contestId, disb.ownerUid, disb.prizeRupees, disb.rank, disb.entryId, undefined, matchingEntry?.userEmail).catch(() => {});
           }
         }
       }
@@ -532,13 +602,14 @@ export default function App() {
       // 3. Update all contest attempts in state and localStorage
       setUserQuizAttempts(prev => {
         const updated = prev.map(att => {
-          const matchesContest = att.contestId === contestId || att.attemptId.includes(contestId);
+          const attContest = att.contestId || att.competitionId;
+          const matchesContest = attContest ? attContest === contestId : att.attemptId.includes(contestId);
           if (matchesContest) {
             const matchingDisb = disbursements.find(d => 
-              (att.entryId && d.entryId === att.entryId) ||
               d.ownerUid === att.ownerUid || 
               d.ownerUid === att.userId ||
-              (userEmailOwnerUid && d.ownerUid === userEmailOwnerUid)
+              (userEmailOwnerUid && d.ownerUid === userEmailOwnerUid) ||
+              (!d.ownerUid && att.entryId && d.entryId === att.entryId)
             );
             const prize = matchingDisb ? matchingDisb.prizeRupees : 0;
             const rank = matchingDisb ? matchingDisb.rank : (att.rank || 1);
@@ -568,7 +639,8 @@ export default function App() {
 
       // Update lastQuizResult if it matches settled contest
       setLastQuizResult(prev => {
-        if (prev && (prev.contestId === contestId || prev.attemptId.includes(contestId))) {
+        const prevContest = prev?.contestId || prev?.competitionId;
+        if (prev && (prevContest ? prevContest === contestId : prev.attemptId.includes(contestId))) {
           const matchingDisb = disbursements.find(d => 
             (prev.entryId && d.entryId === prev.entryId) ||
             d.ownerUid === prev.ownerUid || 
@@ -655,9 +727,7 @@ export default function App() {
             }
             return c;
           });
-          if (!isFirestoreQuotaExceeded()) {
-            saveContestToFirestore({ ...nextToPromote, status: 'active' }).catch(() => {});
-          }
+          saveContestIfChanged({ ...nextToPromote, status: 'active' });
         }
       }
 
@@ -871,17 +941,6 @@ export default function App() {
     };
 
     let active = true;
-    (async () => {
-      try {
-        const res = await fetchContestsFromFirestoreAuthoritative();
-        if (active && res.ok) {
-          applyAuthoritativeCloudContests(res.contests);
-        }
-      } catch (err) {
-        console.warn('Firestore contests load error:', err);
-      }
-    })();
-
     const unsubscribe = subscribeToContestsFromFirestore(
       (liveContests) => {
         if (active) {
@@ -926,12 +985,10 @@ export default function App() {
         localStorage.setItem('quizkart_active_contests', JSON.stringify(updated));
       } catch {}
 
-      // Automatically update state in Admin Panel database (Firestore) if quota allows
-      if (!isFirestoreQuotaExceeded()) {
-        const liveContest = updated.find(c => c.id === contestId);
-        if (liveContest) {
-          saveContestToFirestore(liveContest).catch(() => {});
-        }
+      // Automatically update state in Admin Panel database (Firestore) only on actual state transition
+      const liveContest = updated.find(c => c.id === contestId);
+      if (liveContest) {
+        saveContestIfChanged(liveContest);
       }
 
       return updated;
@@ -992,10 +1049,8 @@ export default function App() {
             localStorage.setItem('quizkart_current_active_contest', JSON.stringify(nextToPromote));
           } catch {}
 
-          // Automatically sync updated statuses to Firestore if quota allows
-          if (!isFirestoreQuotaExceeded()) {
-            saveContestToFirestore(nextToPromote).catch(() => {});
-          }
+          // Automatically sync updated statuses to Firestore only when transition changes
+          saveContestIfChanged(nextToPromote);
         }, 0);
 
         return withPromoted;
@@ -1010,9 +1065,7 @@ export default function App() {
             const expiredContest = updated.find(c => c.id === expiredContestId);
             if (expiredContest) {
               localStorage.setItem('quizkart_current_active_contest', JSON.stringify(expiredContest));
-              if (!isFirestoreQuotaExceeded()) {
-                saveContestToFirestore(expiredContest).catch(() => {});
-              }
+              saveContestIfChanged(expiredContest);
             }
           } catch {}
         }, 0);
@@ -1069,9 +1122,7 @@ export default function App() {
               localStorage.setItem('quizkart_current_active_contest', JSON.stringify(readyContest));
             } catch {}
 
-            if (!isFirestoreQuotaExceeded()) {
-              saveContestToFirestore(readyContest).catch(() => {});
-            }
+            saveContestIfChanged(readyContest);
 
             return finalized;
           }
@@ -1538,6 +1589,19 @@ export default function App() {
     }
   });
 
+  const contestMetaRef = useRef({
+    entryFee: activeContest?.entryFee,
+    type: activeContest?.type,
+    brand: todayPrize?.brand,
+    retailValue: todayPrize?.retailValue
+  });
+  contestMetaRef.current = {
+    entryFee: activeContest?.entryFee,
+    type: activeContest?.type,
+    brand: todayPrize?.brand,
+    retailValue: todayPrize?.retailValue
+  };
+
   // Persistent Real Joins & Leaderboard synchronization with Firestore in real-time
   useEffect(() => {
     const contestId = activeContest?.id;
@@ -1561,7 +1625,7 @@ export default function App() {
       setLeaderboardSyncError(null);
       contestBackend.loadContestEntries(contestId, cloudEntries);
       const activeList = contestBackend.getActiveEntries(contestId);
-      const feeRupees = activeContest?.entryFee || 100;
+      const feeRupees = contestMetaRef.current.entryFee || 100;
       const poolCalc = contestBackend.getPoolCalculation(contestId, feeRupees);
       const confirmedCount = poolCalc.confirmedPaidEntries;
 
@@ -1624,9 +1688,9 @@ export default function App() {
         ? mapEntriesToLeaderboard(
             activeList,
             currUid,
-            activeContest?.type === 'product',
-            todayPrize?.brand,
-            todayPrize?.retailValue
+            contestMetaRef.current.type === 'product',
+            contestMetaRef.current.brand,
+            contestMetaRef.current.retailValue
           )
         : [];
       if (mapped.length > 0) {
@@ -1647,37 +1711,21 @@ export default function App() {
       }
     };
 
-    // Immediate authoritative fetch on contest switch so devices don't show stale data
-    fetchContestEntriesWithStatusFromFirestore(contestId)
-      .then((res) => {
-        if (!isEffectActive) return;
-        if (res.ok) {
-          syncEntries(res.entries);
-        } else {
-          setIsLeaderboardLoading(false);
-          setLeaderboardSyncError(res.errorMessage || 'Unable to load contest standings');
-        }
-      })
-      .catch(() => {
-        if (isEffectActive) {
-          setIsLeaderboardLoading(false);
-        }
-      });
-
     const unsub = subscribeToContestEntriesFromFirestore(
       contestId,
       syncEntries,
       (err) => {
         if (!isEffectActive) return;
         setIsLeaderboardLoading(false);
-        setLeaderboardSyncError(err?.message || 'Real-time standings sync interrupted');
+        console.warn('Firestore leaderboard sync notice:', err?.code || err?.message);
+        setLeaderboardSyncError(null);
       }
     );
     return () => {
       isEffectActive = false;
       unsub();
     };
-  }, [activeContest?.id, activeContest?.entryFee, activeContest?.type, currentUser?.uid, userProfile?.uid, userProfile?.id, todayPrize?.brand, todayPrize?.retailValue]);
+  }, [activeContest?.id, currentUser?.uid, userProfile?.uid, userProfile?.id]);
 
   const [deposits, setDeposits] = useState<DepositRequest[]>(() => {
     try {
@@ -1810,11 +1858,36 @@ export default function App() {
 
   // Authoritative real-time Firestore synchronization for deposits (all auth types: Google + Email/Phone + Admin Panel)
   useEffect(() => {
-    const targetUid = currentUser?.uid || userProfile?.uid || '';
-    const targetEmail = (currentUser?.email || userProfile?.email || '').trim().toLowerCase();
-    const isAdmin = targetEmail === AUTHORIZED_ADMIN_EMAIL || isAdminPageActive;
+    const targetEmail = (
+      (isUserAuthenticated && userProfile?.email)
+        ? userProfile.email
+        : (userProfile?.email || currentUser?.email || '')
+    ).trim().toLowerCase();
+    const candidateUids = Array.from(new Set(
+      [currentUser?.uid, userProfile?.uid, userProfile?.id, userProfile?.customUserId]
+        .filter(Boolean)
+        .map((v) => String(v).trim())
+    ));
+    const targetUid = candidateUids[0] || '';
+    const isVerifiedAdmin = isFirebaseVerifiedAdmin(adminAuth.currentUser) || isFirebaseVerifiedAdmin(currentUser);
+    const isAdmin = (targetEmail === AUTHORIZED_ADMIN_EMAIL && isVerifiedAdmin) || isAdminPageActive;
+
+    // Wait until a user signs in or Admin Panel opens before querying user-scoped / admin deposits
+    if (!isAdmin && !isUserAuthenticated && !currentUser && !targetEmail && candidateUids.length === 0) {
+      return;
+    }
 
     let hasCloudSnapshot = false;
+
+    const matchesCandidateUid = (ownerUid?: string, userId?: string) => {
+      const stripUsr = (v: string) => v.replace(/^usr-/, '');
+      const o = String(ownerUid || '').trim();
+      const u = String(userId || '').trim();
+      return candidateUids.some((cid) => {
+        const sc = stripUsr(cid);
+        return (o && (o === cid || stripUsr(o) === sc)) || (u && (u === cid || stripUsr(u) === sc));
+      });
+    };
 
     const mergeCloudDeposits = (cloudDeposits: DepositRequest[], isAuthoritativeSnapshot = true) => {
       if (!cloudDeposits) return;
@@ -1887,8 +1960,8 @@ export default function App() {
         });
 
         const merged = Array.from(map.values()).sort((a, b) => {
-          const timeA = new Date(a.createdAt || a.timestamp || 0).getTime();
-          const timeB = new Date(b.createdAt || b.timestamp || 0).getTime();
+          const timeA = parseTransactionTimeMs(a.timestamp, a.createdAt, a.date);
+          const timeB = parseTransactionTimeMs(b.timestamp, b.createdAt, b.date);
           return timeB - timeA;
         });
 
@@ -1898,7 +1971,7 @@ export default function App() {
             const emailKey = `quizkart_user_deposits_permanent_${targetEmail}`;
             const userScoped = merged.filter((item) => {
               const e = (item.userEmail || item.email || '').trim().toLowerCase();
-              return e === targetEmail || (targetUid && (item.ownerUid === targetUid || item.userId === targetUid));
+              return e === targetEmail || matchesCandidateUid(item.ownerUid, item.userId);
             });
             if (userScoped.length > 0 || hasCloudSnapshot) {
               localStorage.setItem(emailKey, JSON.stringify(compactDepositsForLocalCache(userScoped)));
@@ -1921,36 +1994,50 @@ export default function App() {
       });
     };
 
-    // 1. Initial direct fetch from Firestore (loads for Admin or current signed-in user)
-    fetchDepositsWithStatusFromFirestore(isAdmin ? undefined : targetUid, isAdmin ? undefined : targetEmail)
-      .then((res) => {
-        if (res && res.ok) {
-          mergeCloudDeposits(res.deposits || [], true);
-        }
-      })
-      .catch((err) => console.warn('Firestore initial deposits load notice:', err));
-
-    // 2. Real-time subscription to Firestore /deposits collection
+    // Real-time subscription to Firestore /deposits collection
     const unsub = subscribeToDepositsFromFirestore(
       (cloudDeposits) => {
         mergeCloudDeposits(cloudDeposits, true);
       },
-      isAdmin ? undefined : targetUid,
+      isAdmin ? undefined : candidateUids,
       isAdmin ? undefined : targetEmail
     );
 
     return () => {
       unsub();
     };
-  }, [currentUser?.uid, currentUser?.email, currentUser?.emailVerified, userProfile?.uid, userProfile?.email, isAdminPageActive]);
+  }, [isUserAuthenticated, currentUser?.uid, currentUser?.email, userProfile?.uid, userProfile?.email, isAdminPageActive]);
 
   // Authoritative real-time Firestore synchronization for withdrawals (all auth types: Google + Email/Phone + Admin Panel)
   useEffect(() => {
-    const targetUid = currentUser?.uid || userProfile?.uid || '';
-    const targetEmail = (currentUser?.email || userProfile?.email || '').trim().toLowerCase();
-    const isAdmin = targetEmail === AUTHORIZED_ADMIN_EMAIL || isAdminPageActive;
+    const targetEmail = (
+      (isUserAuthenticated && userProfile?.email)
+        ? userProfile.email
+        : (userProfile?.email || currentUser?.email || '')
+    ).trim().toLowerCase();
+    const candidateUids = Array.from(new Set(
+      [currentUser?.uid, userProfile?.uid, userProfile?.id, userProfile?.customUserId]
+        .filter(Boolean)
+        .map((v) => String(v).trim())
+    ));
+    const isVerifiedAdmin = isFirebaseVerifiedAdmin(adminAuth.currentUser) || isFirebaseVerifiedAdmin(currentUser);
+    const isAdmin = (targetEmail === AUTHORIZED_ADMIN_EMAIL && isVerifiedAdmin) || isAdminPageActive;
+
+    if (!isAdmin && !isUserAuthenticated && !currentUser && !targetEmail && candidateUids.length === 0) {
+      return;
+    }
 
     let hasCloudSnapshot = false;
+
+    const matchesCandidateUid = (ownerUid?: string, userId?: string) => {
+      const stripUsr = (v: string) => v.replace(/^usr-/, '');
+      const o = String(ownerUid || '').trim();
+      const u = String(userId || '').trim();
+      return candidateUids.some((cid) => {
+        const sc = stripUsr(cid);
+        return (o && (o === cid || stripUsr(o) === sc)) || (u && (u === cid || stripUsr(u) === sc));
+      });
+    };
 
     const mergeCloudWithdrawals = (cloudWithdrawals: WithdrawalRequest[], isAuthoritativeSnapshot = true) => {
       if (!cloudWithdrawals) return;
@@ -2023,8 +2110,8 @@ export default function App() {
         });
 
         const merged = Array.from(map.values()).sort((a, b) => {
-          const timeA = new Date(a.createdAt || a.timestamp || 0).getTime();
-          const timeB = new Date(b.createdAt || b.timestamp || 0).getTime();
+          const timeA = parseTransactionTimeMs(a.timestamp, a.createdAt, a.date);
+          const timeB = parseTransactionTimeMs(b.timestamp, b.createdAt, b.date);
           return timeB - timeA;
         });
 
@@ -2034,7 +2121,7 @@ export default function App() {
             const emailKey = `quizkart_user_withdrawals_permanent_${targetEmail}`;
             const userScoped = merged.filter((item) => {
               const e = (item.userEmail || item.email || '').trim().toLowerCase();
-              return e === targetEmail || (targetUid && (item.ownerUid === targetUid || item.userId === targetUid));
+              return e === targetEmail || matchesCandidateUid(item.ownerUid, item.userId);
             });
             if (userScoped.length > 0 || hasCloudSnapshot) {
               localStorage.setItem(emailKey, JSON.stringify(userScoped));
@@ -2057,26 +2144,18 @@ export default function App() {
       });
     };
 
-    fetchWithdrawalsWithStatusFromFirestore(isAdmin ? undefined : targetUid, isAdmin ? undefined : targetEmail)
-      .then((res) => {
-        if (res && res.ok) {
-          mergeCloudWithdrawals(res.withdrawals || [], true);
-        }
-      })
-      .catch((err) => console.warn('Firestore initial withdrawals load notice:', err));
-
     const unsubWithdrawals = subscribeToWithdrawalsFromFirestore(
       (cloudWithdrawals) => {
         mergeCloudWithdrawals(cloudWithdrawals, true);
       },
-      isAdmin ? undefined : targetUid,
+      isAdmin ? undefined : candidateUids,
       isAdmin ? undefined : targetEmail
     );
 
     return () => {
       unsubWithdrawals();
     };
-  }, [currentUser?.uid, currentUser?.email, currentUser?.emailVerified, userProfile?.uid, userProfile?.email, isAdminPageActive]);
+  }, [isUserAuthenticated, currentUser?.uid, currentUser?.email, userProfile?.uid, userProfile?.email, isAdminPageActive]);
 
   // Boot-time + real-time Firestore profile sync for authenticated email/phone users (ensures Wallet & Total Won stay synchronized on reload and after atomic withdrawal/refund transactions)
   useEffect(() => {
@@ -2085,7 +2164,7 @@ export default function App() {
     const targetUid = userProfile.uid || currentUser?.uid || '';
 
     const applyRemoteProfile = (remoteProfile: Partial<UserProfile> | null) => {
-      if (withdrawalTxInFlightRef.current > 0) return;
+      if (withdrawalTxInFlightRef.current > 0 || settlementTxInFlightRef.current > 0) return;
       if (!remoteProfile || (remoteProfile as any).isDeleted) return;
       const remoteEmail = (remoteProfile.email || '').trim().toLowerCase();
       if (remoteEmail && remoteEmail !== cleanEmail) return;
@@ -2099,50 +2178,104 @@ export default function App() {
         };
         const remoteUpdatedMs = toValidMs((remoteProfile as any).updatedAt);
         const localUpdatedMs = toValidMs((prev as any).updatedAt);
+        const remoteIsNewerOrEqual = remoteUpdatedMs >= localUpdatedMs;
         const hasNewRemoteDepositCredit = Boolean(
           (remoteProfile as any).lastCreditedDepositId &&
           (remoteProfile as any).lastCreditedDepositId !== (prev as any).lastCreditedDepositId
         );
         const nextWallet = remoteProfile.walletBalance !== undefined && (
-          remoteUpdatedMs >= localUpdatedMs ||
+          remoteIsNewerOrEqual ||
           prev.walletBalance === undefined ||
           hasNewRemoteDepositCredit
         )
           ? Math.max(0, Number(remoteProfile.walletBalance))
           : Math.max(0, Number(prev.walletBalance || 0));
         const nextTotalWon = Math.max(Number(remoteProfile.totalWonAmount || 0), Number(prev.totalWonAmount || 0));
+        const nextWinningsSpent = Math.max(
+          Number(remoteProfile.winningsSpentOnEntries || 0),
+          Number(prev.winningsSpentOnEntries || 0)
+        );
+        const nextQuizzesPlayed = Math.max(Number(remoteProfile.quizzesPlayed || 0), Number(prev.quizzesPlayed || 0));
         const nextBlocked = remoteProfile.isBlocked !== undefined ? Boolean(remoteProfile.isBlocked) : Boolean(prev.isBlocked);
+
+        const nextName = remoteIsNewerOrEqual && remoteProfile.name?.trim()
+          ? remoteProfile.name.trim()
+          : prev.name;
+        const nextMobile = remoteIsNewerOrEqual && remoteProfile.mobile !== undefined && String(remoteProfile.mobile).trim()
+          ? String(remoteProfile.mobile).trim()
+          : prev.mobile;
+        const nextCountryCode = remoteIsNewerOrEqual && remoteProfile.countryCode?.trim()
+          ? remoteProfile.countryCode.trim()
+          : prev.countryCode;
+        const nextAvatarUrl = remoteIsNewerOrEqual && remoteProfile.avatarUrl !== undefined && String(remoteProfile.avatarUrl).trim()
+          ? remoteProfile.avatarUrl
+          : prev.avatarUrl;
+        const nextEmail = remoteIsNewerOrEqual && remoteEmail
+          ? remoteEmail
+          : prev.email;
+        const nextCustomId = remoteProfile.customUserId || prev.customUserId;
+
+        const profileFieldsChanged =
+          nextName !== prev.name ||
+          nextMobile !== prev.mobile ||
+          nextCountryCode !== prev.countryCode ||
+          nextAvatarUrl !== prev.avatarUrl ||
+          nextEmail !== prev.email;
 
         if (
           !hasNewRemoteDepositCredit &&
+          !profileFieldsChanged &&
           nextWallet === Number(prev.walletBalance || 0) &&
           nextTotalWon === Number(prev.totalWonAmount || 0) &&
+          nextWinningsSpent === Number(prev.winningsSpentOnEntries || 0) &&
+          nextQuizzesPlayed === Number(prev.quizzesPlayed || 0) &&
           nextBlocked === Boolean(prev.isBlocked) &&
           (!remoteProfile.customUserId || remoteProfile.customUserId === prev.customUserId)
         ) {
+          lastCloudSyncedUpdatedAtRef.current = (remoteProfile as any).updatedAt || prev.updatedAt || '';
+          lastSyncedProfileDigestRef.current = buildProfileSyncDigest(prev);
           return prev;
         }
 
-        const merged: UserProfile = {
-          ...prev,
-          ...remoteProfile,
-          id: remoteProfile.customUserId || remoteProfile.id || prev.id,
-          customUserId: remoteProfile.customUserId || prev.customUserId || prev.id,
-          walletBalance: nextWallet,
-          totalWonAmount: nextTotalWon,
-          isBlocked: nextBlocked,
-          updatedAt: (remoteProfile as any).updatedAt || prev.updatedAt || new Date().toISOString()
-        };
+        const merged: UserProfile = remoteIsNewerOrEqual
+          ? {
+              ...prev,
+              ...remoteProfile,
+              id: nextCustomId || remoteProfile.id || prev.id,
+              customUserId: nextCustomId || prev.id,
+              name: nextName,
+              mobile: nextMobile,
+              countryCode: nextCountryCode,
+              avatarUrl: nextAvatarUrl,
+              email: nextEmail,
+              walletBalance: nextWallet,
+              totalWonAmount: nextTotalWon,
+              winningsSpentOnEntries: nextWinningsSpent,
+              quizzesPlayed: nextQuizzesPlayed,
+              isBlocked: nextBlocked,
+              updatedAt: (remoteProfile as any).updatedAt || prev.updatedAt || new Date().toISOString()
+            }
+          : {
+              ...prev,
+              id: nextCustomId || prev.id,
+              customUserId: nextCustomId || prev.customUserId || prev.id,
+              walletBalance: nextWallet,
+              totalWonAmount: nextTotalWon,
+              winningsSpentOnEntries: nextWinningsSpent,
+              quizzesPlayed: nextQuizzesPlayed,
+              isBlocked: nextBlocked,
+              lastCreditedDepositId: hasNewRemoteDepositCredit
+                ? (remoteProfile as any).lastCreditedDepositId
+                : prev.lastCreditedDepositId
+            };
+        lastCloudSyncedUpdatedAtRef.current = merged.updatedAt || '';
+        lastSyncedProfileDigestRef.current = buildProfileSyncDigest(merged);
         try {
-          localStorage.setItem('quizkart_user_profile', JSON.stringify(merged));
+          safeSetLocalStorageJson('quizkart_user_profile', merged);
         } catch {}
         return merged;
       });
     };
-
-    fetchUserProfile(targetUid, cleanEmail)
-      .then(applyRemoteProfile)
-      .catch(() => {});
 
     const unsubProfile = subscribeToUserProfileFromFirestore(targetUid, cleanEmail, applyRemoteProfile);
     return () => {
@@ -2172,8 +2305,26 @@ export default function App() {
     } catch {}
   }, [userProfile.email]);
 
+  const buildProfileSyncDigest = (p?: Partial<UserProfile> | null) =>
+    JSON.stringify([
+      Number(p?.walletBalance) || 0,
+      Number(p?.totalWonAmount) || 0,
+      Number(p?.winningsSpentOnEntries) || 0,
+      Number(p?.quizzesPlayed) || 0,
+      (p?.name || '').trim(),
+      (p?.email || '').trim().toLowerCase(),
+      (p?.mobile || '').trim(),
+      (p?.countryCode || '').trim(),
+      p?.avatarUrl || '',
+      Boolean(p?.isBlocked),
+      Boolean(p?.isRegistered)
+    ]);
+
   const userProfileRef = useRef<UserProfile>(userProfile);
   userProfileRef.current = userProfile;
+  const lastCloudSyncedUpdatedAtRef = useRef<string>('');
+  const lastSyncedProfileDigestRef = useRef<string>('');
+  const lastWrittenPresenceStateRef = useRef<boolean | null>(null);
 
   const handleAddDeposit = useCallback(async (newDeposit: Partial<DepositRequest> & { amount: number }): Promise<{
     success: boolean;
@@ -2312,53 +2463,80 @@ export default function App() {
   const withdrawalTxInFlightRef = useRef<number>(0);
   const userQuizAttemptsRef = useRef<QuizAttemptResult[]>([]);
 
-  const handleAddWithdrawal = useCallback((newWithdrawal: Partial<WithdrawalRequest> & { amount: number }) => {
+  const handleAddWithdrawal = useCallback(async (newWithdrawal: Partial<WithdrawalRequest> & { amount: number }): Promise<{
+    success: boolean;
+    error?: string;
+    withdrawal?: WithdrawalRequest;
+  } | undefined> => {
     if (withdrawalTxInFlightRef.current > 0) return;
     const reqAmt = Number(newWithdrawal.amount);
-    if (isNaN(reqAmt) || reqAmt < 10 || reqAmt > 5000) return;
+    if (isNaN(reqAmt) || reqAmt < 100 || reqAmt > 5000) {
+      const errMsg = reqAmt < 100
+        ? 'Minimum withdrawal amount is ₹100.'
+        : (reqAmt > 5000 ? 'Maximum withdrawal amount is ₹5000 per request.' : 'Please enter a valid withdrawal amount.');
+      showTunedToast(errMsg);
+      return { success: false, error: errMsg };
+    }
 
     const currentSnap = userProfileRef.current;
     const preTxBalance = Math.max(0, Number(currentSnap.walletBalance) || 0);
-    if (reqAmt > preTxBalance) return;
-
     const resolvedEmail = (newWithdrawal.userEmail || newWithdrawal.email || currentSnap.email || '').trim();
     const resolvedEmailLower = resolvedEmail.toLowerCase();
+    const submissionLockKey = resolvedEmailLower || currentSnap.uid || currentSnap.id || 'active_user';
     const eligibilityCheck = contestBackend.validateAndSubmitWithdrawal(
-      { ...newWithdrawal, amount: reqAmt },
+      { ...newWithdrawal, id: '', amount: reqAmt },
       currentSnap.uid || currentSnap.id || '',
       resolvedEmailLower,
       withdrawals,
       currentSnap.totalWonAmount,
       preTxBalance,
-      userQuizAttemptsRef.current
+      userQuizAttemptsRef.current,
+      {
+        entryFeesSpentOnWinnings: Math.max(0, Number(currentSnap.winningsSpentOnEntries) || 0)
+      }
     );
-    if (!eligibilityCheck.success) return;
+    if (!eligibilityCheck.success) {
+      const errMsg = eligibilityCheck.error || 'Withdrawal validation failed.';
+      showTunedToast(errMsg);
+      return { success: false, error: errMsg };
+    }
 
-    const wthId = newWithdrawal.id ? formatWithdrawalId(newWithdrawal.id) : getNextWithdrawalId(withdrawals);
+    if (reqAmt > preTxBalance) {
+      const errMsg = `Insufficient wallet balance. You only have ₹${preTxBalance} available.`;
+      showTunedToast(errMsg);
+      return { success: false, error: errMsg };
+    }
 
-    // Strict idempotency guard: prevent duplicate submission/deduction for the same request ID or active pending withdrawal
-    if (processedWithdrawalTxIdsRef.current.has(wthId)) return;
+    // Strict idempotency guard: prevent concurrent double-submit or duplicate active pending withdrawal
+    if (processedWithdrawalTxIdsRef.current.has(`INFLIGHT::${submissionLockKey}`)) {
+      return { success: false, error: 'A withdrawal submission is already in progress. Please wait.' };
+    }
     const existingAlreadyRecorded = (withdrawals || []).some((w) => {
       if (!w) return false;
-      const existingId = formatWithdrawalId(w.id);
-      if (existingId === wthId && (w.walletDeducted || w.status !== 'pending')) return true;
       const wEmail = (w.userEmail || w.email || '').trim().toLowerCase();
       return Boolean(resolvedEmailLower && wEmail === resolvedEmailLower && w.status === 'pending');
     });
-    if (existingAlreadyRecorded) return;
-    processedWithdrawalTxIdsRef.current.add(wthId);
+    if (existingAlreadyRecorded) {
+      return {
+        success: false,
+        error: 'A withdrawal request is currently pending verification. You cannot submit another withdrawal until the active request is processed.'
+      };
+    }
+
+    processedWithdrawalTxIdsRef.current.add(`INFLIGHT::${submissionLockKey}`);
     withdrawalTxInFlightRef.current += 1;
 
     const nowIso = new Date().toISOString();
+    // Ignore any client-chosen withdrawal ID; sequential ID is assigned exclusively by trusted backend
     const fullWithdrawal: WithdrawalRequest = {
       ...newWithdrawal,
-      id: wthId,
-      requestId: newWithdrawal.requestId || wthId,
+      id: '',
+      requestId: '',
       ownerUid: newWithdrawal.ownerUid || currentSnap.uid || currentSnap.id || '',
       userId: newWithdrawal.userId || currentSnap.id || currentSnap.uid || '',
       userName: newWithdrawal.userName || currentSnap.name,
-      userEmail: resolvedEmail,
-      email: resolvedEmail,
+      userEmail: resolvedEmailLower,
+      email: resolvedEmailLower,
       phone: newWithdrawal.phone || currentSnap.mobile,
       accountHolderName: newWithdrawal.accountHolderName || currentSnap.name,
       accountNumber: newWithdrawal.accountNumber || '',
@@ -2369,159 +2547,101 @@ export default function App() {
       date: newWithdrawal.date || nowIso.split('T')[0],
       createdAt: newWithdrawal.createdAt || nowIso,
       updatedAt: nowIso,
-      status: newWithdrawal.status || 'pending',
-      walletDeducted: true,
-      walletDeductedAmount: reqAmt,
+      status: 'pending',
+      walletDeducted: false,
       walletRefunded: false
     };
 
-    // 1. Instant local wallet deduction across Header, Profile Wallet & Withdrawal screen (without competing syncUserProfile)
-    const optimisticBalance = Math.max(0, preTxBalance - reqAmt);
-    const updatedProfileLocal: UserProfile = {
-      ...currentSnap,
-      walletBalance: optimisticBalance,
-      updatedAt: nowIso
-    };
-    setUserProfile(updatedProfileLocal);
     try {
-      localStorage.setItem('quizkart_user_profile', JSON.stringify(updatedProfileLocal));
-      const cleanEmailLower = resolvedEmail.toLowerCase();
-      const existingUsers: UserProfile[] = JSON.parse(localStorage.getItem('quizkart_registered_users') || '[]');
-      if (Array.isArray(existingUsers)) {
-        const idx = existingUsers.findIndex(
-          (u) =>
-            (u.email && cleanEmailLower && u.email.toLowerCase() === cleanEmailLower) ||
-            (u.id && currentSnap.id && u.id === currentSnap.id)
-        );
-        if (idx >= 0) {
-          existingUsers[idx] = { ...existingUsers[idx], walletBalance: optimisticBalance, updatedAt: nowIso };
-          localStorage.setItem('quizkart_registered_users', JSON.stringify(existingUsers));
-        }
+      // Execute atomic backend withdrawal transaction + sequential ID allocation FIRST
+      const txRes = await submitWithdrawalTransaction(fullWithdrawal, currentSnap);
+      if (!txRes.success || !txRes.withdrawal?.id) {
+        const errMsg = txRes.error || 'Unable to submit withdrawal request right now. Please try again.';
+        showTunedToast(errMsg);
+        return { success: false, error: errMsg };
       }
-    } catch {}
 
-    // 2. Persist deduplicated withdrawal record in state & permanent user logs
-    setWithdrawals((prev) => {
-      const exists = prev.some((w) => w && formatWithdrawalId(w.id) === wthId);
-      const nextList = exists
-        ? prev.map((w) => (w && formatWithdrawalId(w.id) === wthId ? fullWithdrawal : w))
-        : [fullWithdrawal, ...prev];
+      const assignedId = formatWithdrawalId(txRes.withdrawal.id);
+      const finalWth: WithdrawalRequest = {
+        ...fullWithdrawal,
+        ...txRes.withdrawal,
+        id: assignedId,
+        requestId: txRes.withdrawal.requestId || assignedId,
+        walletDeducted: true,
+        walletDeductedAmount: reqAmt,
+        walletRefunded: false
+      };
+      processedWithdrawalTxIdsRef.current.add(finalWth.id);
+
+      const authoritativeBal = txRes.newWalletBalance !== undefined
+        ? Math.max(0, Number(txRes.newWalletBalance))
+        : Math.max(0, preTxBalance - reqAmt);
+      const syncIso = finalWth.updatedAt || new Date().toISOString();
+
+      const syncedProfile: UserProfile = {
+        ...userProfileRef.current,
+        walletBalance: authoritativeBal,
+        updatedAt: syncIso
+      };
+      lastCloudSyncedUpdatedAtRef.current = syncIso;
+      lastSyncedProfileDigestRef.current = buildProfileSyncDigest(syncedProfile);
+      setUserProfile(syncedProfile);
+
       try {
-        localStorage.setItem('quizkart_admin_withdrawals', JSON.stringify(nextList));
-      } catch {}
-      return nextList;
-    });
-
-    try {
-      const cleanEmail = resolvedEmail.toLowerCase();
-      if (cleanEmail) {
-        const emailKey = `quizkart_user_withdrawals_permanent_${cleanEmail}`;
-        const savedEmailPerm = localStorage.getItem(emailKey);
-        const emailList = savedEmailPerm ? JSON.parse(savedEmailPerm) : [];
-        if (Array.isArray(emailList)) {
-          const filteredEmail = emailList.filter((item: any) => item && formatWithdrawalId(item.id) !== wthId);
-          localStorage.setItem(emailKey, JSON.stringify([fullWithdrawal, ...filteredEmail]));
-        }
-      }
-      const savedPerm = localStorage.getItem('quizkart_user_withdrawals_permanent');
-      const list = savedPerm ? JSON.parse(savedPerm) : [];
-      if (Array.isArray(list)) {
-        const filtered = list.filter((item: any) => item && formatWithdrawalId(item.id) !== wthId);
-        localStorage.setItem('quizkart_user_withdrawals_permanent', JSON.stringify([fullWithdrawal, ...filtered]));
-      }
-    } catch {}
-
-    // 3. Execute atomic Firestore transaction for withdrawal creation + single idempotent wallet deduction
-    submitWithdrawalTransaction(fullWithdrawal, currentSnap)
-      .then((txRes) => {
-        if (!txRes.success) {
-          // Roll back optimistic deduction if backend rejected (e.g. insufficient authoritative funds)
-          processedWithdrawalTxIdsRef.current.delete(wthId);
-          const rollbackIso = new Date().toISOString();
-          const rolledBackProfile: UserProfile = {
-            ...userProfileRef.current,
-            walletBalance: preTxBalance,
-            updatedAt: rollbackIso
-          };
-          setUserProfile(rolledBackProfile);
-          try {
-            localStorage.setItem('quizkart_user_profile', JSON.stringify(rolledBackProfile));
-            localStorage.removeItem('quizkart_active_pending_withdrawal_id');
-            const cleanEmail = resolvedEmail.toLowerCase();
-            if (cleanEmail) {
-              const emailKey = `quizkart_user_withdrawals_permanent_${cleanEmail}`;
-              const emailList = JSON.parse(localStorage.getItem(emailKey) || '[]');
-              if (Array.isArray(emailList)) {
-                localStorage.setItem(emailKey, JSON.stringify(emailList.filter((item: any) => item && formatWithdrawalId(item.id) !== wthId)));
-              }
-            }
-            const permList = JSON.parse(localStorage.getItem('quizkart_user_withdrawals_permanent') || '[]');
-            if (Array.isArray(permList)) {
-              localStorage.setItem('quizkart_user_withdrawals_permanent', JSON.stringify(permList.filter((item: any) => item && formatWithdrawalId(item.id) !== wthId)));
-            }
-          } catch {}
-          setWithdrawals((prev) => {
-            const rolledBackList = prev.filter((w) => w && formatWithdrawalId(w.id) !== wthId);
-            try {
-              localStorage.setItem('quizkart_admin_withdrawals', JSON.stringify(rolledBackList));
-            } catch {}
-            return rolledBackList;
-          });
-          if (txRes.error) {
-            showTunedToast(txRes.error);
+        localStorage.setItem('quizkart_user_profile', JSON.stringify(syncedProfile));
+        localStorage.setItem('quizkart_active_pending_withdrawal_id', finalWth.id);
+        const cleanEmailLower = resolvedEmail.toLowerCase();
+        const existingUsers: UserProfile[] = JSON.parse(localStorage.getItem('quizkart_registered_users') || '[]');
+        if (Array.isArray(existingUsers)) {
+          const idx = existingUsers.findIndex(
+            (u) =>
+              (u.email && cleanEmailLower && u.email.toLowerCase() === cleanEmailLower) ||
+              (u.id && currentSnap.id && u.id === currentSnap.id)
+          );
+          if (idx >= 0) {
+            existingUsers[idx] = { ...existingUsers[idx], walletBalance: authoritativeBal, updatedAt: syncIso };
+            localStorage.setItem('quizkart_registered_users', JSON.stringify(existingUsers));
           }
-          return;
         }
+      } catch {}
 
-        if (txRes.withdrawal?.id && txRes.withdrawal.id !== wthId) {
-          const finalWth = { ...fullWithdrawal, ...txRes.withdrawal, id: txRes.withdrawal.id, requestId: txRes.withdrawal.requestId || txRes.withdrawal.id };
-          processedWithdrawalTxIdsRef.current.add(finalWth.id);
-          setWithdrawals((prev) => {
-            const nextList = [finalWth, ...prev.filter((w) => w && formatWithdrawalId(w.id) !== wthId && w.id !== finalWth.id)];
-            try {
-              localStorage.setItem('quizkart_admin_withdrawals', JSON.stringify(nextList));
-            } catch {}
-            return nextList;
-          });
-          try {
-            localStorage.setItem('quizkart_active_pending_withdrawal_id', finalWth.id);
-            const cleanEmail = resolvedEmail.toLowerCase();
-            if (cleanEmail) {
-              const emailKey = `quizkart_user_withdrawals_permanent_${cleanEmail}`;
-              const emailList = JSON.parse(localStorage.getItem(emailKey) || '[]');
-              if (Array.isArray(emailList)) {
-                const updatedEmailList = [finalWth, ...emailList.filter((item: any) => item && formatWithdrawalId(item.id) !== wthId && item.id !== finalWth.id)];
-                localStorage.setItem(emailKey, JSON.stringify(updatedEmailList));
-              }
-            }
-            const permList = JSON.parse(localStorage.getItem('quizkart_user_withdrawals_permanent') || '[]');
-            if (Array.isArray(permList)) {
-              const updatedPerm = [finalWth, ...permList.filter((item: any) => item && formatWithdrawalId(item.id) !== wthId && item.id !== finalWth.id)];
-              localStorage.setItem('quizkart_user_withdrawals_permanent', JSON.stringify(updatedPerm));
-            }
-          } catch {}
-        }
-
-        if (txRes.newWalletBalance !== undefined) {
-          const authoritativeBal = Math.max(0, Number(txRes.newWalletBalance));
-          const syncIso = new Date().toISOString();
-          setUserProfile((prev) => {
-            if (Number(prev.walletBalance) === authoritativeBal) return prev;
-            const synced = { ...prev, walletBalance: authoritativeBal, updatedAt: syncIso };
-            try {
-              localStorage.setItem('quizkart_user_profile', JSON.stringify(synced));
-            } catch {}
-            return synced;
-          });
-        }
-      })
-      .catch((err) => {
-        console.warn('Firestore atomic withdrawal transaction notice:', err);
-        saveWithdrawalToFirestore(fullWithdrawal).catch(() => {});
-      })
-      .finally(() => {
-        withdrawalTxInFlightRef.current = Math.max(0, withdrawalTxInFlightRef.current - 1);
+      setWithdrawals((prev) => {
+        const nextList = [finalWth, ...prev.filter((w) => w && formatWithdrawalId(w.id) !== assignedId && w.id !== finalWth.id)];
+        try {
+          localStorage.setItem('quizkart_admin_withdrawals', JSON.stringify(nextList));
+        } catch {}
+        return nextList;
       });
+
+      try {
+        const cleanEmail = resolvedEmail.toLowerCase();
+        if (cleanEmail) {
+          const emailKey = `quizkart_user_withdrawals_permanent_${cleanEmail}`;
+          const savedEmailPerm = localStorage.getItem(emailKey);
+          const emailList = savedEmailPerm ? JSON.parse(savedEmailPerm) : [];
+          if (Array.isArray(emailList)) {
+            const updatedEmailList = [finalWth, ...emailList.filter((item: any) => item && formatWithdrawalId(item.id) !== assignedId && item.id !== finalWth.id)];
+            localStorage.setItem(emailKey, JSON.stringify(updatedEmailList));
+          }
+        }
+        const savedPerm = localStorage.getItem('quizkart_user_withdrawals_permanent');
+        const list = savedPerm ? JSON.parse(savedPerm) : [];
+        if (Array.isArray(list)) {
+          const updatedPerm = [finalWth, ...list.filter((item: any) => item && formatWithdrawalId(item.id) !== assignedId && item.id !== finalWth.id)];
+          localStorage.setItem('quizkart_user_withdrawals_permanent', JSON.stringify(updatedPerm));
+        }
+      } catch {}
+
+      return { success: true, withdrawal: finalWth };
+    } catch (err: any) {
+      console.warn('Firestore atomic withdrawal transaction notice:', err);
+      const errMsg = err?.message || 'Unable to submit withdrawal request right now. Please try again.';
+      showTunedToast(errMsg);
+      return { success: false, error: errMsg };
+    } finally {
+      processedWithdrawalTxIdsRef.current.delete(`INFLIGHT::${submissionLockKey}`);
+      withdrawalTxInFlightRef.current = Math.max(0, withdrawalTxInFlightRef.current - 1);
+    }
   }, [withdrawals, showTunedToast]);
 
   // Dynamic Active Deposit QR state synced with Firestore & LocalStorage
@@ -2540,15 +2660,6 @@ export default function App() {
 
   // Global Quiz Timer Firestore Synchronization & Lock Subscription
   useEffect(() => {
-    fetchQuizTimerFromFirestore().then((remoteTimer) => {
-      if (typeof remoteTimer === 'number' && remoteTimer > 0) {
-        setGlobalQuizTimer(remoteTimer);
-        try {
-          localStorage.setItem('quizkart_global_quiz_timer', remoteTimer.toString());
-        } catch {}
-      }
-    }).catch(() => {});
-
     const unsubscribeTimer = subscribeToQuizTimer((remoteTimer) => {
       if (typeof remoteTimer === 'number' && remoteTimer > 0) {
         setGlobalQuizTimer(remoteTimer);
@@ -2678,7 +2789,7 @@ export default function App() {
     userQuizAttempts
   ]);
 
-  // Subscribe to real-time user quiz attempts from Firestore permanently
+  // Subscribe to real-time user quiz attempts from Firestore permanently (all history retained across sessions/devices)
   useEffect(() => {
     const activeTargetUid = currentUser?.uid || userProfile?.uid || userProfile?.id;
     const activeTargetEmail = (userProfile?.email || currentUser?.email || '').trim().toLowerCase();
@@ -2691,72 +2802,78 @@ export default function App() {
       userEmail: activeTargetEmail || undefined
     };
 
-    // 1. Initial fetch from Firestore
-    fetchUserQuizAttemptsFromFirestore(identifier).then(cloudAttempts => {
-      if (cloudAttempts) {
-        setUserQuizAttempts(prev => {
-          const map = new Map<string, QuizAttemptResult>();
-          prev.forEach(a => {
-            if (a && a.attemptId) {
-              const aEmail = (a.userEmail || '').trim().toLowerCase();
-              if (activeTargetEmail && aEmail && aEmail !== activeTargetEmail) return;
-              map.set(a.attemptId, a);
-            }
-          });
-          cloudAttempts.forEach(a => {
-            if (a && a.attemptId) {
-              const aEmail = (a.userEmail || '').trim().toLowerCase();
-              if (activeTargetEmail && aEmail && aEmail !== activeTargetEmail) return;
-              map.set(a.attemptId, a);
-            }
-          });
-          const merged = Array.from(map.values()).sort((a, b) => {
-            const timeA = new Date(a.submittedAt || 0).getTime();
-            const timeB = new Date(b.submittedAt || 0).getTime();
-            return timeB - timeA;
-          });
-          try {
-            localStorage.setItem('quizkart_user_quiz_attempts', JSON.stringify(merged));
-            if (activeTargetEmail) {
-              localStorage.setItem(`quizkart_user_quiz_attempts_${activeTargetEmail}`, JSON.stringify(merged));
-            }
-          } catch {}
-          return merged;
-        });
-      }
-    }).catch(() => {});
-
-    // 2. Real-time updates subscription
     const unsubscribe = subscribeToUserQuizAttempts(identifier, (cloudAttempts) => {
-      if (cloudAttempts) {
-        setUserQuizAttempts(prev => {
-          const map = new Map<string, QuizAttemptResult>();
-          prev.forEach(a => {
-            if (a && a.attemptId) {
-              const aEmail = (a.userEmail || '').trim().toLowerCase();
-              if (activeTargetEmail && aEmail && aEmail !== activeTargetEmail) return;
-              map.set(a.attemptId, a);
+      if (!cloudAttempts) return;
+      let resolvedUniqueRealCount = 0;
+      let resolvedSettledWonSum = 0;
+      setUserQuizAttempts(prev => {
+        const map = new Map<string, QuizAttemptResult>();
+        const ingest = (a: QuizAttemptResult) => {
+          if (!a || !a.attemptId) return;
+          const aEmail = (a.userEmail || '').trim().toLowerCase();
+          if (activeTargetEmail && aEmail && aEmail !== activeTargetEmail) return;
+          const existing = map.get(a.attemptId);
+          if (!existing) {
+            map.set(a.attemptId, a);
+          } else {
+            const preferIncoming =
+              (a.settlementStatus === 'settled' && existing.settlementStatus !== 'settled') ||
+              ((Number(a.finalPrizeRupees) || 0) > (Number(existing.finalPrizeRupees) || 0));
+            map.set(a.attemptId, preferIncoming ? { ...existing, ...a } : { ...a, ...existing });
+          }
+        };
+        prev.forEach(ingest);
+        cloudAttempts.forEach(ingest);
+        const merged = Array.from(map.values()).sort((a, b) => {
+          const timeA = new Date(a.submittedAt || 0).getTime();
+          const timeB = new Date(b.submittedAt || 0).getTime();
+          return timeB - timeA;
+        });
+
+        const uniqueWonKeys = new Set<string>();
+        merged.forEach((att) => {
+          if (att && !att.isPracticeMode && !(att as any).isDemo && !String(att.attemptId || '').startsWith('ATT-DEMO-')) {
+            resolvedUniqueRealCount += 1;
+            const wonKey = att.contestId || att.attemptId;
+            if (att.rewardType !== 'product' && wonKey && !uniqueWonKeys.has(wonKey) && att.settlementStatus === 'settled') {
+              const prize = Number(att.finalPrizeRupees ?? att.rewardAmount ?? 0) || 0;
+              if (prize > 0) {
+                resolvedSettledWonSum += prize;
+                uniqueWonKeys.add(wonKey);
+              }
             }
-          });
-          cloudAttempts.forEach(a => {
-            if (a && a.attemptId) {
-              const aEmail = (a.userEmail || '').trim().toLowerCase();
-              if (activeTargetEmail && aEmail && aEmail !== activeTargetEmail) return;
-              map.set(a.attemptId, a);
-            }
-          });
-          const merged = Array.from(map.values()).sort((a, b) => {
-            const timeA = new Date(a.submittedAt || 0).getTime();
-            const timeB = new Date(b.submittedAt || 0).getTime();
-            return timeB - timeA;
-          });
+          }
+        });
+
+        try {
+          localStorage.setItem('quizkart_user_quiz_attempts', JSON.stringify(merged));
+          if (activeTargetEmail) {
+            localStorage.setItem(`quizkart_user_quiz_attempts_${activeTargetEmail}`, JSON.stringify(merged));
+          }
+        } catch {}
+        return merged;
+      });
+
+      // Keep lifetime QUIZZES PLAYED and TOTAL WON synchronized without altering WALLET CREDITS
+      if (resolvedUniqueRealCount > 0 || resolvedSettledWonSum > 0) {
+        setUserProfile((prev) => {
+          const prevEmail = (prev.email || '').trim().toLowerCase();
+          if (activeTargetEmail && prevEmail && prevEmail !== activeTargetEmail) return prev;
+          const nextPlayed = Math.max(Number(prev.quizzesPlayed) || 0, resolvedUniqueRealCount);
+          const nextTotalWon = Math.max(Number(prev.totalWonAmount) || 0, resolvedSettledWonSum);
+          if (nextPlayed === (Number(prev.quizzesPlayed) || 0) && nextTotalWon === (Number(prev.totalWonAmount) || 0)) {
+            return prev;
+          }
+          const updated: UserProfile = {
+            ...prev,
+            quizzesPlayed: nextPlayed,
+            totalWonAmount: nextTotalWon,
+            updatedAt: new Date().toISOString()
+          };
           try {
-            localStorage.setItem('quizkart_user_quiz_attempts', JSON.stringify(merged));
-            if (activeTargetEmail) {
-              localStorage.setItem(`quizkart_user_quiz_attempts_${activeTargetEmail}`, JSON.stringify(merged));
-            }
+            safeSetLocalStorageJson('quizkart_user_profile', updated);
           } catch {}
-          return merged;
+          return updated;
         });
       }
     });
@@ -2765,12 +2882,28 @@ export default function App() {
 
   // Listen for background settlement updates (Req 4 & 5)
   useEffect(() => {
-    const handleProfileUpdate = () => {
+    const handleProfileUpdate = (evt?: Event) => {
       try {
+        const customDetail = (evt as CustomEvent)?.detail as Partial<UserProfile> | undefined;
         const saved = localStorage.getItem('quizkart_user_profile');
-        if (saved) {
-          setUserProfile(JSON.parse(saved));
-        }
+        const parsed: Partial<UserProfile> | null =
+          customDetail && typeof customDetail === 'object' && (customDetail.email || customDetail.name || customDetail.id)
+            ? customDetail
+            : (saved ? JSON.parse(saved) : null);
+        if (!parsed || typeof parsed !== 'object') return;
+        setUserProfile((prev) => {
+          const rawPrevMs = new Date(prev?.updatedAt || 0).getTime();
+          const rawNextMs = new Date(parsed?.updatedAt || 0).getTime();
+          const prevMs = Number.isFinite(rawPrevMs) ? rawPrevMs : 0;
+          const nextMs = Number.isFinite(rawNextMs) ? rawNextMs : 0;
+          if (nextMs > 0 && prevMs > 0 && nextMs < prevMs) {
+            return prev;
+          }
+          return {
+            ...prev,
+            ...parsed
+          } as UserProfile;
+        });
       } catch {}
     };
 
@@ -2850,10 +2983,12 @@ export default function App() {
       const matchesUser = (a.userId && canonicalizeUserId(a.userId) === canonicalUserId) || a.userName === userProfile.name;
       if (!matchesUser) return false;
 
-      // Direct match on contest ID
-      if (a.contestId && a.contestId === activeContest.id) return true;
+      // Direct match on competition/contest ID; never let another competition's attempt satisfy this contest
+      if (a.contestId || a.competitionId) {
+        return a.contestId === activeContest.id || a.competitionId === activeContest.id;
+      }
 
-      // Title match within active contest live window
+      // Legacy fallback title match only when attempt has no explicit contestId
       if (activeContest.title && a.title === activeContest.title) {
         if (activeContest.activatedAt) {
           const actTime = new Date(activeContest.activatedAt).getTime();
@@ -3057,39 +3192,60 @@ export default function App() {
                 sameLocalUser ? (Number(localSaved.totalWonAmount) || 0) : 0
               );
 
+              const remoteIsNewerOrEqual = !sameLocalUser || remoteUpdatedMs >= localUpdatedMs;
               const merged: UserProfile = {
                 ...prev,
-                ...(sameLocalUser ? localSaved : {}),
-                ...remoteProfile,
+                ...(remoteIsNewerOrEqual ? (sameLocalUser ? localSaved : {}) : remoteProfile),
+                ...(remoteIsNewerOrEqual ? remoteProfile : localSaved),
                 id: normalizedId,
                 customUserId: normalizedId,
                 userNumber: userNum < 999999 ? userNum : (normalizedId.match(/(\d+)/) ? parseInt(normalizedId.match(/(\d+)/)![1], 10) : undefined),
                 uid: user.uid,
-                name: (sameLocalUser ? localSaved.name : '') || remoteProfile.name || user.displayName || prev.name,
+                name: (remoteIsNewerOrEqual
+                  ? (remoteProfile.name || (sameLocalUser ? localSaved.name : ''))
+                  : ((sameLocalUser ? localSaved.name : '') || remoteProfile.name)) || user.displayName || prev.name,
                 email: resolvedEmail,
-                avatarUrl: (sameLocalUser ? localSaved.avatarUrl : '') || remoteProfile.avatarUrl || user.photoURL || prev.avatarUrl,
-                mobile: (sameLocalUser ? localSaved.mobile : '') || remoteProfile.mobile || prev.mobile,
-                countryCode: (sameLocalUser ? localSaved.countryCode : '') || remoteProfile.countryCode || prev.countryCode || '+91',
+                avatarUrl: (remoteIsNewerOrEqual
+                  ? (remoteProfile.avatarUrl || (sameLocalUser ? localSaved.avatarUrl : ''))
+                  : ((sameLocalUser ? localSaved.avatarUrl : '') || remoteProfile.avatarUrl)) || user.photoURL || prev.avatarUrl,
+                mobile: (remoteIsNewerOrEqual
+                  ? (remoteProfile.mobile || (sameLocalUser ? localSaved.mobile : ''))
+                  : ((sameLocalUser ? localSaved.mobile : '') || remoteProfile.mobile)) || prev.mobile,
+                countryCode: (remoteIsNewerOrEqual
+                  ? (remoteProfile.countryCode || (sameLocalUser ? localSaved.countryCode : ''))
+                  : ((sameLocalUser ? localSaved.countryCode : '') || remoteProfile.countryCode)) || prev.countryCode || '+91',
                 walletBalance: resolvedWalletBalance,
                 totalWonAmount: resolvedTotalWon,
                 isRegistered: true
               };
               try {
-                localStorage.setItem('quizkart_user_profile', JSON.stringify(merged));
+                safeSetLocalStorageJson('quizkart_user_profile', merged);
               } catch {}
               return merged;
             });
           } else {
             // New user registration via Google Sign-In or user without Firestore ID:
-            // Check if local cache has an authentic, verified ID or if registered users list has it
-            const resolvedEmail = (localSaved.email || user.email || userProfile.email || '').trim().toLowerCase();
-            const existingResolved = resolveCanonicalUserId(resolvedEmail, localSaved.customUserId || localSaved.id);
+            // Check if local cache has an authentic, verified ID matching this exact user/email
+            const resolvedEmail = (
+              user.email ||
+              (localSaved.uid === user.uid ? localSaved.email : '') ||
+              userProfile.email ||
+              ''
+            ).trim().toLowerCase();
+            const isSameLocalSavedUser = Boolean(
+              (localSaved.uid && localSaved.uid === user.uid) ||
+              (resolvedEmail && localSaved.email && localSaved.email.trim().toLowerCase() === resolvedEmail)
+            );
+            const existingResolved = resolveCanonicalUserId(
+              resolvedEmail,
+              isSameLocalSavedUser ? (localSaved.customUserId || localSaved.id) : undefined
+            );
 
             let canonicalId = existingResolved.id;
             let userNum = existingResolved.userNumber;
 
             if (!canonicalId || !/^(?:QK-)?USR-\d+$/i.test(canonicalId)) {
-              // Execute atomic Firestore transaction to calculate next sequential user number and bind customUserId to their doc
+              // Execute atomic backend/Firestore transaction to allocate next sequential user number and bind customUserId to their doc
               const assigned = await assignSequentialUserIdViaTransaction(
                 user.uid,
                 resolvedEmail
@@ -3157,22 +3313,6 @@ export default function App() {
 
           const merged = Array.from(map.values()).sort((a, b) => Number(a.id) - Number(b.id));
 
-          // If local questions had items not in cloud, sync them to cloud in background only if authenticated as admin
-          const currentUser = auth.currentUser;
-          const isAdminUser = Boolean(
-            currentUser && (
-              currentUser.email === 'nmlcompany720@gmail.com' ||
-              localStorage.getItem('quizkart_admin_authenticated') === 'true'
-            )
-          );
-          if (isAdminUser) {
-            for (const q of cleanLocal) {
-              if (!cleanCloud.some(cq => Number(cq.id) === Number(q.id))) {
-                saveQuestionToFirestore(q).catch(() => {});
-              }
-            }
-          }
-
           if (merged.length > 0) {
             questionPoolManager.saveAllQuestions(merged).catch(() => {});
             return merged;
@@ -3181,70 +3321,6 @@ export default function App() {
         });
       } catch (err) {
         console.warn('Firestore questions load notice:', err);
-      }
-
-      try {
-        const resolvedInitialContestId = activeContest?.id || activeContestId;
-        if (resolvedInitialContestId) {
-          const entryRes = await fetchContestEntriesWithStatusFromFirestore(resolvedInitialContestId);
-          if (entryRes.ok) {
-            contestBackend.loadContestEntries(resolvedInitialContestId, entryRes.entries || []);
-            const activeList = contestBackend.getActiveEntries(resolvedInitialContestId);
-            const feeRupees = activeContest?.entryFee || 100;
-            const poolCalc = contestBackend.getPoolCalculation(resolvedInitialContestId, feeRupees);
-            const confirmedPaidCount = poolCalc.confirmedPaidEntries;
-
-            setRealActiveParticipants(confirmedPaidCount);
-            try {
-              localStorage.setItem('quizkart_real_active_participants', String(confirmedPaidCount));
-            } catch {}
-
-            setContests(prev => {
-              const updated = prev.map(c => {
-                if (c.id === resolvedInitialContestId) {
-                  return {
-                    ...c,
-                    realJoins: confirmedPaidCount,
-                    confirmedPaidEntries: confirmedPaidCount,
-                    totalRevenue: poolCalc.totalRevenueRupees,
-                    prizePoolPaise: poolCalc.prizePoolPaise,
-                    referralPoolPaise: poolCalc.referralPoolPaise,
-                    platformMarginPaise: poolCalc.platformMarginPaise,
-                    winnerSlots: poolCalc.winnerSlots
-                  };
-                }
-                return c;
-              });
-              try {
-                localStorage.setItem('quizkart_active_contests', JSON.stringify(updated));
-              } catch {}
-              return updated;
-            });
-
-            setPoolData(prev => ({
-              ...prev,
-              activeParticipants: confirmedPaidCount,
-              totalPoolAmount: poolCalc.prizePoolRupees,
-              productPrizeValue: poolCalc.prizePoolRupees
-            }));
-
-            const mapped = activeList.length > 0
-              ? mapEntriesToLeaderboard(
-                  activeList,
-                  currentUser?.uid || userProfile?.uid,
-                  activeContest?.type === 'product',
-                  todayPrize?.brand,
-                  todayPrize?.retailValue
-                )
-              : [];
-            setLeaderboard(mapped);
-            try {
-              localStorage.setItem('quizkart_leaderboard', JSON.stringify(mapped));
-            } catch {}
-          }
-        }
-      } catch (err) {
-        console.warn('Firestore contest entries load notice:', err);
       }
     }
 
@@ -3315,10 +3391,13 @@ export default function App() {
     });
 
     let remoteUser: Partial<UserProfile> | null = null;
+    let remoteLookupErrCode: string | undefined;
     try {
-      const fetched = await fetchUserProfile(matchedFirebaseUid || existingMatch?.uid || '', cleanInputEmail);
-      if (fetched && !(fetched as any).isDeleted && (fetched as any).status !== 'deleted') {
-        remoteUser = fetched;
+      const lookupRes = await fetchUserProfileWithStatus(matchedFirebaseUid || existingMatch?.uid || '', cleanInputEmail);
+      if (lookupRes.profile && !(lookupRes.profile as any).isDeleted && (lookupRes.profile as any).status !== 'deleted') {
+        remoteUser = lookupRes.profile;
+      } else if (lookupRes.errorCode) {
+        remoteLookupErrCode = lookupRes.errorCode;
       }
     } catch {}
 
@@ -3336,9 +3415,29 @@ export default function App() {
           : 'player@123');
 
     let updatedProfile: UserProfile;
+    const remoteMatchUpdatedMs = (() => {
+      const t = new Date((remoteUser as any)?.updatedAt || 0).getTime();
+      return Number.isFinite(t) ? t : 0;
+    })();
+    const localMatchUpdatedMs = (() => {
+      const t = new Date((existingMatch as any)?.updatedAt || 0).getTime();
+      return Number.isFinite(t) ? t : 0;
+    })();
     const baseMatch = (existingMatch || remoteUser)
-      ? ({ ...(existingMatch || {}), ...(remoteUser || {}) } as Partial<UserProfile>)
+      ? (remoteUser && (!existingMatch || remoteMatchUpdatedMs >= localMatchUpdatedMs)
+          ? ({ ...(existingMatch || {}), ...remoteUser, avatarUrl: remoteUser.avatarUrl || existingMatch?.avatarUrl } as Partial<UserProfile>)
+          : ({ ...(remoteUser || {}), ...(existingMatch || {}), avatarUrl: existingMatch?.avatarUrl || remoteUser?.avatarUrl } as Partial<UserProfile>))
       : null;
+
+    // Duplicate registration protection: never create a duplicate account or overwrite existing user if new registration attempted for an existing email
+    if (userData.isExistingLogin === false && baseMatch && baseMatch.isRegistered !== false) {
+      throw new Error('An account with this email already exists. Please sign in instead.');
+    }
+    if (userData.isExistingLogin === false && !baseMatch && remoteLookupErrCode === 'resource-exhausted') {
+      throw new Error('Registration server quota limit reached. Please try again later.');
+    }
+
+    const isExistingLoginFlow = Boolean(userData.isExistingLogin || baseMatch);
 
     if (baseMatch) {
       const existingId = baseMatch.customUserId || baseMatch.id || '';
@@ -3353,16 +3452,21 @@ export default function App() {
         `usr_${cleanInputEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 
       if (!canonicalId) {
-        const assigned = await assignSequentialUserIdViaTransaction(
-          resolvedExistingUid,
-          cleanInputEmail
-        );
-        canonicalId = assigned.customUserId;
-        finalUserNumber = assigned.userNumber;
+        if (isExistingLoginFlow) {
+          canonicalId = resolvedExistingUid;
+          finalUserNumber = 0;
+        } else {
+          const assigned = await assignSequentialUserIdViaTransaction(
+            resolvedExistingUid,
+            cleanInputEmail
+          );
+          canonicalId = assigned.customUserId;
+          finalUserNumber = assigned.userNumber;
+        }
       }
 
-      const remoteUpdatedMs = new Date((remoteUser as any)?.updatedAt || 0).getTime();
-      const localUpdatedMs = new Date((existingMatch as any)?.updatedAt || 0).getTime();
+      const remoteUpdatedMs = remoteMatchUpdatedMs;
+      const localUpdatedMs = localMatchUpdatedMs;
       const hasNewRemoteDepositCredit = Boolean(
         (remoteUser as any)?.lastCreditedDepositId &&
         (remoteUser as any).lastCreditedDepositId !== (existingMatch as any)?.lastCreditedDepositId
@@ -3379,6 +3483,9 @@ export default function App() {
         baseMatch.createdAt ||
         (baseMatch.registrationDate && baseMatch.registrationDate.includes('T') ? baseMatch.registrationDate : undefined) ||
         nowIso;
+      const resolvedUpdatedAt =
+        (remoteUpdatedMs >= localUpdatedMs ? (remoteUser as any)?.updatedAt : (existingMatch as any)?.updatedAt) ||
+        nowIso;
 
       // RETURNING LOGGED-IN USER: Persist and load their actual real-time database state without resetting
       updatedProfile = {
@@ -3390,7 +3497,7 @@ export default function App() {
         name: baseMatch.name || userData.name.trim(),
         mobile: baseMatch.mobile || cleanInputMobile,
         countryCode: baseMatch.countryCode || userData.countryCode || '+91',
-        email: userData.email.trim() || baseMatch.email || cleanInputEmail,
+        email: cleanInputEmail || (baseMatch.email || userData.email).trim().toLowerCase(),
         avatarUrl: baseMatch.avatarUrl || userData.avatarUrl,
         address: baseMatch.address || {
           fullName: baseMatch.name || userData.name.trim(),
@@ -3410,7 +3517,7 @@ export default function App() {
         status: baseMatch.isBlocked ? 'blocked' : (baseMatch.status || 'active'),
         registrationDate: (baseMatch.registrationDate || todayDateOnly).split('|')[0].trim().split('T')[0].trim(),
         createdAt: resolvedCreatedAt,
-        updatedAt: nowIso,
+        updatedAt: resolvedUpdatedAt,
         passwordStatus: plainPassword,
         hasPassword: true
       };
@@ -3522,12 +3629,19 @@ export default function App() {
       } catch {}
     }
 
-    // Persist complete registration/login record in Firestore BEFORE marking registration complete in UI
-    await syncUserProfile(updatedProfile, { throwOnError: true });
-
-    setUserProfile(updatedProfile);
-    setIsUserAuthenticated(true);
-    setIsAuthModalOpen(false);
+    if (!isExistingLoginFlow) {
+      // NEW USER REGISTRATION: Persist complete registration record in Firestore BEFORE marking registration complete in UI
+      await syncUserProfile(updatedProfile, { throwOnError: true });
+      setUserProfile(updatedProfile);
+      setIsUserAuthenticated(true);
+      setIsAuthModalOpen(false);
+    } else {
+      // EXISTING USER SIGN-IN: Authenticate immediately and sync updates non-blockingly so quota never breaks returning login
+      syncUserProfile(updatedProfile, { isExistingLogin: true }).catch(() => {});
+      setUserProfile(updatedProfile);
+      setIsUserAuthenticated(true);
+      setIsAuthModalOpen(false);
+    }
     try {
       localStorage.setItem('quizkart_user_profile', JSON.stringify(updatedProfile));
       localStorage.setItem('quizkart_profile_manually_saved', 'true');
@@ -3551,75 +3665,109 @@ export default function App() {
     handleShowNotice(`Welcome ${updatedProfile.name}!`);
   }, [userProfile, currentUser, handleShowNotice, userQuizAttempts, quizQuestions]);
 
-  // Handler when user updates their Email from Edit Profile -> Initial Auth Screen
-  const handleUpdateEmailOnly = useCallback(async (newEmail: string) => {
-    const cleanEmail = newEmail.trim();
-    if (!cleanEmail) return;
-
+  // Dedicated profile update handler with synchronous localStorage & cloud persistence
+  const handleUpdateProfile = useCallback((
+    updatedRaw: UserProfile,
+    options?: { skipCloudProfileSync?: boolean; previousEmail?: string }
+  ) => {
+    const previousEmail = (options?.previousEmail || userProfileRef.current?.email || '').trim().toLowerCase();
+    const nowIso = updatedRaw.updatedAt || new Date().toISOString();
+    const cleanUpdatedEmail = (updatedRaw.email || '').trim().toLowerCase();
     const updated: UserProfile = {
-      ...userProfile,
-      email: cleanEmail,
-      isRegistered: true
+      ...updatedRaw,
+      email: cleanUpdatedEmail || updatedRaw.email,
+      updatedAt: nowIso
     };
 
-    setUserProfile(updated);
+    // 1. Persist localStorage caches FIRST so any listener reading storage gets fresh profile data immediately
     try {
-      localStorage.setItem('quizkart_user_profile', JSON.stringify(updated));
+      safeSetLocalStorageJson('quizkart_user_profile', updated);
       localStorage.setItem('quizkart_profile_manually_saved', 'true');
 
-      const rawUsers = localStorage.getItem('quizkart_registered_users');
-      const existingUsers: UserProfile[] = rawUsers ? JSON.parse(rawUsers) : [...DEFAULT_REGISTERED_USERS];
+      const existingUsers: UserProfile[] = JSON.parse(localStorage.getItem('quizkart_registered_users') || '[]');
       if (Array.isArray(existingUsers)) {
         const idx = existingUsers.findIndex(
           (u) =>
             u &&
-            ((u.id && userProfile.id && u.id === userProfile.id) ||
-              (u.email && userProfile.email && u.email.toLowerCase() === userProfile.email.toLowerCase()))
+            ((u.uid && updated.uid && u.uid === updated.uid) ||
+              (u.id && updated.id && u.id === updated.id) ||
+              (u.email && cleanUpdatedEmail && u.email.trim().toLowerCase() === cleanUpdatedEmail) ||
+              (u.email && previousEmail && u.email.trim().toLowerCase() === previousEmail))
         );
         if (idx >= 0) {
-          existingUsers[idx] = { ...existingUsers[idx], ...updated, email: cleanEmail };
+          existingUsers[idx] = { ...existingUsers[idx], ...updated };
         } else {
-          existingUsers.unshift(updated);
+          existingUsers.push(updated);
         }
-        localStorage.setItem('quizkart_registered_users', JSON.stringify(existingUsers));
+        safeSetLocalStorageJson('quizkart_registered_users', compactRegisteredUsersForLocalCache(existingUsers));
+      }
+
+      if (previousEmail && cleanUpdatedEmail && previousEmail !== cleanUpdatedEmail) {
+        try {
+          const oldAttemptsKey = `quizkart_user_quiz_attempts_${previousEmail}`;
+          const newAttemptsKey = `quizkart_user_quiz_attempts_${cleanUpdatedEmail}`;
+          const oldAtt = localStorage.getItem(oldAttemptsKey);
+          if (oldAtt && !localStorage.getItem(newAttemptsKey)) {
+            localStorage.setItem(newAttemptsKey, oldAtt);
+          }
+        } catch {}
       }
     } catch {}
 
-    setIsEmailChangeMode(false);
-    await syncUserProfile(updated);
-    handleShowNotice(`Email updated to ${cleanEmail} and synced with Admin Panel!`);
-  }, [userProfile, handleShowNotice]);
-
-  // Dedicated profile update handler with synchronous localStorage & cloud persistence
-  const handleUpdateProfile = useCallback((updatedRaw: UserProfile) => {
-    const updated: UserProfile = {
-      ...updatedRaw,
-      updatedAt: updatedRaw.updatedAt || new Date().toISOString()
-    };
+    // 2. Update authoritative React userProfile state & ref immediately
+    userProfileRef.current = updated;
+    if (options?.skipCloudProfileSync) {
+      lastCloudSyncedUpdatedAtRef.current = nowIso;
+    }
     setUserProfile(updated);
-    const ownerUid = auth.currentUser?.uid || updated.uid || updated.id;
-    if (ownerUid) {
-      const modifiedEntries = contestBackend.updateUserProfile(ownerUid, {
-        userName: updated.name,
-        avatarUrl: updated.avatarUrl,
-        city: updated.address?.city,
-        state: updated.address?.state
+
+    const primaryOwnerUid = auth.currentUser?.uid || updated.uid || updated.id;
+    const ownerIds = Array.from(
+      new Set(
+        [primaryOwnerUid, updated.uid, updated.id, updated.customUserId].filter(
+          (v): v is string => Boolean(v && v.trim())
+        )
+      )
+    );
+
+    if (ownerIds.length > 0) {
+      const allModifiedEntries: ContestEntry[] = [];
+      ownerIds.forEach((idKey) => {
+        const modified = contestBackend.updateUserProfile(idKey, {
+          userName: updated.name,
+          avatarUrl: updated.avatarUrl,
+          city: updated.address?.city,
+          state: updated.address?.state
+        });
+        modified.forEach((entry) => {
+          if (!allModifiedEntries.some((m) => m.entryId === entry.entryId)) {
+            allModifiedEntries.push(entry);
+          }
+        });
       });
 
       // Synchronize modified active contest entries to Firestore
-      modifiedEntries.forEach(entry => {
+      allModifiedEntries.forEach(entry => {
         saveContestEntryToFirestore(entry).catch(() => {});
       });
 
-      // Synchronize user name & photo in Firestore contest entries & quiz attempts
-      syncUserNameAcrossContestEntriesInFirestore(ownerUid, updated.name, updated.avatarUrl).catch(() => {});
+      // Synchronize user name & photo in Firestore contest entries, quiz attempts & leaderboard across all owner IDs
+      syncUserNameAcrossContestEntriesInFirestore(
+        primaryOwnerUid || ownerIds[0],
+        updated.name,
+        updated.avatarUrl,
+        ownerIds
+      ).catch(() => {});
+
+      const matchesUpdatedOwner = (entryOwnerUid?: string) =>
+        Boolean(entryOwnerUid && ownerIds.includes(entryOwnerUid));
 
       if (activeContestId) {
         const activeList = contestBackend.getActiveEntries(activeContestId);
         if (activeList.length > 0) {
           const refreshed = contestBackend.getLeaderboard(
             activeContestId,
-            ownerUid,
+            primaryOwnerUid,
             activeContest?.type === 'product',
             todayPrize?.brand,
             todayPrize?.retailValue
@@ -3632,7 +3780,7 @@ export default function App() {
       } else {
         setLeaderboard(prev => {
           const refreshed = prev.map(item => {
-            if (item && item.ownerUid === ownerUid) {
+            if (item && matchesUpdatedOwner(item.ownerUid)) {
               return { ...item, userName: updated.name, avatar: updated.avatarUrl || item.avatar };
             }
             return item;
@@ -3647,18 +3795,26 @@ export default function App() {
       // Synchronize user name in userQuizAttempts state and localStorage
       setUserQuizAttempts(prev => {
         const next = prev.map(att => {
-          if (att && (att.ownerUid === ownerUid || att.userId === ownerUid || att.userId === updated.id)) {
+          const attEmail = (att?.userEmail || '').trim().toLowerCase();
+          const emailMatched = Boolean(
+            attEmail && ((cleanUpdatedEmail && attEmail === cleanUpdatedEmail) || (previousEmail && attEmail === previousEmail))
+          );
+          if (
+            att &&
+            (matchesUpdatedOwner(att.ownerUid) || matchesUpdatedOwner(att.userId) || emailMatched)
+          ) {
             return {
               ...att,
-              userName: updated.name
+              userName: updated.name,
+              ...(cleanUpdatedEmail ? { userEmail: cleanUpdatedEmail } : {})
             };
           }
           return att;
         });
         try {
           localStorage.setItem('quizkart_user_quiz_attempts', JSON.stringify(next));
-          if (updated.email) {
-            localStorage.setItem(`quizkart_user_quiz_attempts_${updated.email.toLowerCase()}`, JSON.stringify(next));
+          if (cleanUpdatedEmail) {
+            localStorage.setItem(`quizkart_user_quiz_attempts_${cleanUpdatedEmail}`, JSON.stringify(next));
           }
         } catch {}
         return next;
@@ -3666,8 +3822,15 @@ export default function App() {
 
       // Synchronize user name in lastQuizResult
       setLastQuizResult(prev => {
-        if (prev && (prev.ownerUid === ownerUid || prev.userId === ownerUid || prev.userId === updated.id)) {
-          const next = { ...prev, userName: updated.name };
+        if (
+          prev &&
+          (matchesUpdatedOwner(prev.ownerUid) || matchesUpdatedOwner(prev.userId))
+        ) {
+          const next = {
+            ...prev,
+            userName: updated.name,
+            ...(cleanUpdatedEmail ? { userEmail: cleanUpdatedEmail } : {})
+          };
           try {
             localStorage.setItem('quizkart_last_result', JSON.stringify(next));
           } catch {}
@@ -3679,31 +3842,39 @@ export default function App() {
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('quizkart_profile_updated', { detail: updated }));
         window.dispatchEvent(new Event('quizkart_attempts_updated'));
+        window.dispatchEvent(new Event('quizkart_users_updated'));
       }
     }
-    try {
-      localStorage.setItem('quizkart_user_profile', JSON.stringify(updated));
-      localStorage.setItem('quizkart_profile_manually_saved', 'true');
 
-      const existingUsers: UserProfile[] = JSON.parse(localStorage.getItem('quizkart_registered_users') || '[]');
-      if (Array.isArray(existingUsers)) {
-        const idx = existingUsers.findIndex(
-          (u) =>
-            (u.email && updated.email && u.email.toLowerCase() === updated.email.toLowerCase()) ||
-            (u.id && updated.id && u.id === updated.id)
-        );
-        if (idx >= 0) {
-          existingUsers[idx] = { ...existingUsers[idx], ...updated };
-        } else {
-          existingUsers.push(updated);
-        }
-        safeSetLocalStorageJson('quizkart_registered_users', compactRegisteredUsersForLocalCache(existingUsers));
-      }
-    } catch {}
-    if (withdrawalTxInFlightRef.current === 0) {
-      syncUserProfile(updated).catch(err => console.warn('Sync profile error:', err));
+    if (!options?.skipCloudProfileSync && withdrawalTxInFlightRef.current === 0) {
+      lastCloudSyncedUpdatedAtRef.current = nowIso;
+      syncUserProfile(updated, {
+        previousEmail: previousEmail && previousEmail !== cleanUpdatedEmail ? previousEmail : undefined
+      }).catch(err => console.warn('Sync profile error:', err));
     }
   }, [activeContestId, activeContest?.type, todayPrize?.brand, todayPrize?.retailValue]);
+
+  // Handler when user updates their Email from Edit Profile -> Initial Auth Screen
+  const handleUpdateEmailOnly = useCallback(async (newEmail: string) => {
+    const cleanEmail = newEmail.trim().toLowerCase();
+    if (!cleanEmail) return;
+    const prevEmail = (userProfileRef.current?.email || userProfile.email || '').trim().toLowerCase();
+
+    const updated: UserProfile = {
+      ...(userProfileRef.current || userProfile),
+      email: cleanEmail,
+      isRegistered: true,
+      updatedAt: new Date().toISOString()
+    };
+
+    await syncUserProfile(updated, {
+      throwOnError: true,
+      previousEmail: prevEmail && prevEmail !== cleanEmail ? prevEmail : undefined
+    });
+    handleUpdateProfile(updated, { skipCloudProfileSync: true, previousEmail: prevEmail });
+    setIsEmailChangeMode(false);
+    handleShowNotice(`Email updated to ${cleanEmail} and synced with Admin Panel!`);
+  }, [userProfile, handleUpdateProfile, handleShowNotice]);
 
   const lastFirestorePresencePingRef = useRef<number>(0);
 
@@ -3750,15 +3921,17 @@ export default function App() {
         notifyPresenceChannel();
       } catch {}
 
-      // Global Firebase Firestore presence heartbeat
+      // Throttled Global Firebase Firestore presence heartbeat (120s interval + transition-only writes)
       if (!isSessionLoggedOut && isOnline && !userProfile?.isBlocked && !userProfile?.isDeleted) {
         const now = Date.now();
-        if (now - lastFirestorePresencePingRef.current > 20000) {
+        if (lastWrittenPresenceStateRef.current !== true || now - lastFirestorePresencePingRef.current > 120000) {
           lastFirestorePresencePingRef.current = now;
+          lastWrittenPresenceStateRef.current = true;
           updateUserPresenceInFirestore(userProfile, true).catch(() => {});
         }
-      } else {
+      } else if (lastWrittenPresenceStateRef.current !== false) {
         lastFirestorePresencePingRef.current = 0;
+        lastWrittenPresenceStateRef.current = false;
         updateUserPresenceInFirestore(userProfile, false).catch(() => {});
       }
     };
@@ -3771,28 +3944,34 @@ export default function App() {
       return;
     }
 
-    // Initial online presence ping
+    // Initial online presence ping (only once per mount / transition)
     lastFirestorePresencePingRef.current = Date.now();
+    lastWrittenPresenceStateRef.current = true;
     updateUserPresenceInFirestore(userProfile, true).catch(() => {});
     updateSessionPresence(document.visibilityState !== 'hidden');
 
     const heartbeatInterval = setInterval(() => {
       updateSessionPresence(document.visibilityState !== 'hidden');
-    }, 1500);
+    }, 5000);
 
     const handleVisibilityChange = () => {
       const isVis = document.visibilityState !== 'hidden';
-      if (isVis) {
+      if (isVis && lastWrittenPresenceStateRef.current !== true) {
         lastFirestorePresencePingRef.current = Date.now();
+        lastWrittenPresenceStateRef.current = true;
         updateUserPresenceInFirestore(userProfile, true).catch(() => {});
-      } else {
+      } else if (!isVis && lastWrittenPresenceStateRef.current !== false) {
+        lastWrittenPresenceStateRef.current = false;
         updateUserPresenceInFirestore(userProfile, false).catch(() => {});
       }
       updateSessionPresence(isVis);
     };
 
     const handleUnload = () => {
-      updateUserPresenceInFirestore(userProfile, false).catch(() => {});
+      if (lastWrittenPresenceStateRef.current === true) {
+        lastWrittenPresenceStateRef.current = false;
+        updateUserPresenceInFirestore(userProfile, false).catch(() => {});
+      }
       updateSessionPresence(false);
     };
 
@@ -3811,13 +3990,18 @@ export default function App() {
     };
   }, [userProfile?.email, userProfile?.isBlocked, userProfile?.isDeleted, isUserAuthenticated, isAuthModalOpen, isEmailChangeMode]);
 
-  // Sync user profile updates to centralized Firebase Firestore collection globally
+  // Sync user profile updates to centralized Firebase Firestore collection globally (zero remote-read echo writes)
   useEffect(() => {
-    if (withdrawalTxInFlightRef.current > 0) return;
+    if (withdrawalTxInFlightRef.current > 0 || settlementTxInFlightRef.current > 0) return;
+    if (userProfile?.updatedAt && userProfile.updatedAt === lastCloudSyncedUpdatedAtRef.current) return;
+    const digest = buildProfileSyncDigest(userProfile);
+    if (digest === lastSyncedProfileDigestRef.current) return;
     if (!isFirestoreQuotaExceeded() && userProfile?.isRegistered && !userProfile?.isDeleted && userProfile?.email) {
+      lastCloudSyncedUpdatedAtRef.current = userProfile.updatedAt || new Date().toISOString();
+      lastSyncedProfileDigestRef.current = digest;
       syncUserProfile(userProfile).catch(() => {});
     }
-  }, [userProfile?.walletBalance, userProfile?.totalWonAmount, userProfile?.name, userProfile?.email, userProfile?.isBlocked, userProfile?.isRegistered]);
+  }, [userProfile?.walletBalance, userProfile?.totalWonAmount, userProfile?.winningsSpentOnEntries, userProfile?.quizzesPlayed, userProfile?.name, userProfile?.email, userProfile?.mobile, userProfile?.countryCode, userProfile?.avatarUrl, userProfile?.isBlocked, userProfile?.isRegistered]);
 
   // JavaScript Dynamic URL & Hash Listener for Secret Admin Route (#admin-gate-99)
   useEffect(() => {
@@ -3927,13 +4111,32 @@ export default function App() {
     setIsWalletConfirmModalOpen(false);
     const feeToDeduct = isPracticeMode ? 0 : activeContestEntryFee;
 
-    // Instantly deduct entry fee from user wallet balance
+    // Instantly deduct entry fee from deposited funds first, overflowing into settled winnings only when deposit is exhausted
     if (feeToDeduct > 0) {
       setUserProfile(prev => {
-        const nextBal = Math.max(0, (prev.walletBalance || 0) - feeToDeduct);
+        const currentBal = Math.max(0, Number(prev.walletBalance) || 0);
+        const currentWinningsSpent = Math.max(0, Number(prev.winningsSpentOnEntries) || 0);
+        const availBefore = contestBackend.getWithdrawableBalance(
+          prev.uid || prev.id || '',
+          prev.email,
+          withdrawals,
+          prev.totalWonAmount,
+          currentBal,
+          userQuizAttemptsRef.current,
+          { entryFeesSpentOnWinnings: currentWinningsSpent }
+        );
+        const overflowFromWinnings = Math.max(
+          0,
+          Math.min(
+            availBefore.withdrawableBalance,
+            feeToDeduct - availBefore.depositedNonWithdrawableBalance
+          )
+        );
+        const nextBal = Math.max(0, currentBal - feeToDeduct);
         const updated = {
           ...prev,
           walletBalance: nextBal,
+          winningsSpentOnEntries: currentWinningsSpent + overflowFromWinnings,
           updatedAt: new Date().toISOString()
         };
         try {
@@ -4005,10 +4208,10 @@ export default function App() {
           localStorage.setItem('quizkart_real_active_participants', String(joinResult.poolCalculation.confirmedPaidEntries));
         } catch {}
 
-        // Update active contest state with Real Joins, Prize Pool, Winner Slots, Revenue
+        // Update ONLY this specific contest state with Real Joins, Prize Pool, Winner Slots, Revenue
         setContests(prev => {
           const updated = prev.map(c => {
-            if (c.id === contestId || c.status === 'active') {
+            if (c.id === contestId) {
               const confirmedCount = joinResult.poolCalculation.confirmedPaidEntries;
               const rev = joinResult.poolCalculation.totalRevenueRupees;
               const targetCap = c.maxParticipants || poolData.targetParticipants || 50;
@@ -4035,7 +4238,7 @@ export default function App() {
             localStorage.setItem('quizkart_active_contests', JSON.stringify(updated));
           } catch {}
           if (!isFirestoreQuotaExceeded()) {
-            const joinedContest = updated.find(c => c.id === contestId || c.status === 'active');
+            const joinedContest = updated.find(c => c.id === contestId);
             if (joinedContest) {
               saveContestToFirestore(joinedContest).catch(() => {});
             }
@@ -4102,6 +4305,8 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const submittedEntryKeysRef = React.useRef<Set<string>>(new Set());
+
   // Process Quiz Submission & Score Calculation
   const handleQuizSubmit = (
     answers: Record<number, number>,
@@ -4111,25 +4316,6 @@ export default function App() {
     securityBreachReason?: string
   ) => {
     const activeTestQuestions = (userAssignedQuestions || []).filter(q => q && q.id != null);
-    if (securityBreached) {
-      try {
-        const newViolation = {
-          id: `SEC-${Math.floor(1000 + Math.random() * 9000)}`,
-          userName: userProfile.name || 'Anonymous Contestant',
-          phone: userProfile.mobile || '+91 98XXX XXXXX',
-          city: userProfile.address.city || 'Bengaluru',
-          timestamp: getCurrentFormattedTimestamp(),
-          violationType: securityBreachReason || 'Proctor Violation: Window blur or tab switch detected',
-          severity: 'Critical (Disqualified)' as const,
-          actionTaken: 'Immediate Auto-Submit with 0 Points & Integrity Flagged',
-          deviceInfo: typeof navigator !== 'undefined' ? `${navigator.userAgent.includes('Mobile') ? 'Mobile Device' : 'Desktop Browser'} • Strict Canvas Active` : 'Web Browser',
-          status: 'Flagged' as const
-        };
-        const existingLogs = localStorage.getItem('quizkart_security_logs');
-        const parsed = existingLogs ? JSON.parse(existingLogs) : [];
-        localStorage.setItem('quizkart_security_logs', JSON.stringify([newViolation, ...parsed]));
-      } catch {}
-    }
 
     // QUIZKART BACKEND: Trusted Backend Submission & Live Ranking (Req 3, 4, 5)
     const contestId = activeContest?.id || 'live_round';
@@ -4151,6 +4337,60 @@ export default function App() {
       activeEntry = jRes.entry;
     }
 
+    const submissionGuardKey = `${contestId}::${activeEntry.entryId}::${ownerUid}`;
+    const existingSavedAttempt = userQuizAttempts.find(a =>
+      a &&
+      (a.contestId === contestId || a.competitionId === contestId) &&
+      a.entryId === activeEntry!.entryId &&
+      (a.ownerUid === ownerUid || a.userId === canonicalizeUserId(userProfile?.id))
+    );
+
+    if (submittedEntryKeysRef.current.has(submissionGuardKey) || activeEntry.isSubmitted) {
+      if (existingSavedAttempt) {
+        setLastQuizResult(existingSavedAttempt);
+        setCurrentTab('quiz_arena');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+    }
+
+    submittedEntryKeysRef.current.add(submissionGuardKey);
+
+    const safeOwnerSlug = String(ownerUid).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28);
+    const scopedAttemptId = activeEntry.attemptId || `att-${contestId}-${activeEntry.entryId}-${safeOwnerSlug}-${Date.now()}`;
+
+    const getSafeBreachDeviceSummary = (): string => {
+      if (typeof navigator === 'undefined' || !navigator.userAgent) return 'Unknown';
+      const ua = navigator.userAgent;
+      let deviceType = 'Unknown';
+      if (/ipad|tablet|playbook|silk/i.test(ua) || (/android/i.test(ua) && !/mobile/i.test(ua))) {
+        deviceType = 'Tablet';
+      } else if (/mobi|iphone|ipod|android.*mobile|windows phone/i.test(ua)) {
+        deviceType = 'Mobile';
+      } else if (/windows|macintosh|linux|cros|x11/i.test(ua)) {
+        deviceType = 'Desktop';
+      }
+      let browser = '';
+      const edgeMatch = ua.match(/Edg\/(\d+)/);
+      const operaMatch = ua.match(/OPR\/(\d+)/);
+      const chromeMatch = ua.match(/Chrome\/(\d+)/);
+      const firefoxMatch = ua.match(/Firefox\/(\d+)/);
+      const safariMatch = ua.match(/Version\/(\d+).*Safari\//);
+      if (edgeMatch) browser = `Edge ${edgeMatch[1]}`;
+      else if (operaMatch) browser = `Opera ${operaMatch[1]}`;
+      else if (chromeMatch) browser = `Chrome ${chromeMatch[1]}`;
+      else if (firefoxMatch) browser = `Firefox ${firefoxMatch[1]}`;
+      else if (safariMatch) browser = `Safari ${safariMatch[1]}`;
+
+      if (deviceType !== 'Unknown' && browser) return `${deviceType} • ${browser}`;
+      if (deviceType !== 'Unknown') return deviceType;
+      return browser || 'Unknown';
+    };
+
+    const safeBreachDeviceInfo = securityBreached ? getSafeBreachDeviceSummary() : '';
+    const breachTimestampFormatted = securityBreached ? getCurrentFormattedTimestamp() : '';
+    const shouldLogNewSecurityBreach = Boolean(securityBreached && !activeEntry.isSubmitted);
+
     const submitResult = contestBackend.submitQuiz({
       contestId,
       entryId: activeEntry.entryId,
@@ -4159,11 +4399,18 @@ export default function App() {
       questions: activeTestQuestions,
       timeTakenSeconds,
       securityBreached,
-      securityBreachReason
+      securityBreachReason,
+      quizId: contestId,
+      attemptId: scopedAttemptId
     });
 
-    const calculatedScore = submitResult.scoreResult ? submitResult.scoreResult.score : 0;
-    const testTotalQuestions = activeTestQuestions.length > 0 ? activeTestQuestions.length : 10;
+    const calculatedScore = submitResult.scoreResult ? submitResult.scoreResult.score : (submitResult.entry?.score || 0);
+    const correctCount = submitResult.scoreResult?.correctCount ?? submitResult.entry?.correctCount ?? 0;
+    const wrongCount = submitResult.scoreResult?.wrongCount ?? submitResult.entry?.wrongCount ?? 0;
+    const calculatedAccuracy = submitResult.scoreResult?.accuracy ?? submitResult.entry?.accuracy ?? ((correctCount + wrongCount) > 0 ? Math.round((correctCount / (correctCount + wrongCount)) * 100) : 0);
+    const immutableTimeTaken = submitResult.entry?.timeTakenSeconds ?? Math.round(timeTakenSeconds);
+    const immutableAnswers = submitResult.entry?.answers ?? answers;
+    const testTotalQuestions = activeTestQuestions.length > 0 ? activeTestQuestions.length : (submitResult.entry?.totalQuestions || 10);
     const isProductContest = activeContest?.type === 'product';
 
     const rankedLeaderboard = mapEntriesToLeaderboard(
@@ -4179,10 +4426,10 @@ export default function App() {
       localStorage.setItem('quizkart_leaderboard', JSON.stringify(rankedLeaderboard));
     } catch {}
 
-    // Update contest live metrics
+    // Update live metrics strictly for the submitted competition ID
     if (submitResult.poolCalculation) {
       setContests(prev => prev.map(c => {
-        if (c.id === contestId || c.status === 'active') {
+        if (c.id === contestId) {
           return {
             ...c,
             realJoins: submitResult.poolCalculation!.confirmedPaidEntries,
@@ -4205,10 +4452,12 @@ export default function App() {
       saveContestEntryToFirestore(submitResult.entry).catch(() => {});
     }
 
-    // Save authoritative leaderboard entries to Firestore
-    rankedLeaderboard.forEach(lbEntry => {
-      saveLeaderboardEntryToFirestore(lbEntry).catch(() => {});
-    });
+    // Save ONLY the submitting user's own leaderboard entry to Firestore to avoid overwriting other users' scores
+    rankedLeaderboard
+      .filter(lbEntry => lbEntry.ownerUid === ownerUid && lbEntry.entryId === activeEntry!.entryId)
+      .forEach(lbEntry => {
+        saveLeaderboardEntryToFirestore(lbEntry).catch(() => {});
+      });
 
     const userRank = submitResult.entry?.rank || 1;
     const prizeRupees = submitResult.entry?.projectedPrizeRupees || 0;
@@ -4238,17 +4487,17 @@ export default function App() {
     // 3. Build Result Object with strictly bounded ranks (maxRank strictly equals total real joins)
     const totalParticipants = submitResult.poolCalculation?.confirmedPaidEntries || rankedLeaderboard.length || 1;
     const finalRank = Math.min(userRank, totalParticipants);
-    const resolvedOwnerUid = userProfile.uid || currentUser?.uid || canonicalUserId;
+    const resolvedOwnerUid = userProfile.uid || currentUser?.uid || ownerUid || canonicalUserId;
     const resolvedUserEmail = (userProfile.email || '').trim().toLowerCase();
 
     const isContestSettled = contestBackend.isContestSettled(activeContest?.id || '');
 
-    // Select one random professional ongoing message upon quiz submission
+    // Select one deterministic/random professional ongoing message upon quiz submission
     const randomOptionIndex = Math.floor(Math.random() * PAYOUT_STATUS_OPTIONS.length);
     const selectedPayoutMessage = PAYOUT_STATUS_OPTIONS[randomOptionIndex];
 
     const attemptResult: QuizAttemptResult = {
-      attemptId: `att-${Date.now()}`,
+      attemptId: submitResult.entry?.attemptId || scopedAttemptId,
       entryId: activeEntry.entryId,
       userId: canonicalUserId,
       ownerUid: resolvedOwnerUid,
@@ -4257,8 +4506,11 @@ export default function App() {
       quizDate: new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }),
       score: calculatedScore,
       totalQuestions: testTotalQuestions,
-      timeTakenSeconds: Math.round(timeTakenSeconds),
-      answers,
+      correctAnswers: correctCount,
+      wrongAnswers: wrongCount,
+      accuracy: calculatedAccuracy,
+      timeTakenSeconds: immutableTimeTaken,
+      answers: immutableAnswers,
       markedForReview,
       rank: finalRank,
       totalParticipants: totalParticipants,
@@ -4274,9 +4526,15 @@ export default function App() {
       upiId: userProfile.upiId,
       securityBreached,
       securityBreachReason,
+      ...(shouldLogNewSecurityBreach ? {
+        securityDeviceInfo: safeBreachDeviceInfo,
+        securityReviewStatus: 'Under Review' as const
+      } : {}),
       title: activeContest?.title || 'Cash Tournament',
-      submittedAt: new Date().toISOString(),
-      contestId: activeContest?.id,
+      submittedAt: submitResult.entry?.submittedAt || new Date().toISOString(),
+      contestId: activeContest?.id || contestId,
+      competitionId: activeContest?.id || contestId,
+      quizId: contestId,
       questions: attemptQuestions
     };
 
@@ -4312,8 +4570,58 @@ export default function App() {
 
     // 4. Update user profile stats if not practice
     if (!isPracticeMode) {
-      // Save history persistently in Firestore
-      recordQuizAttemptInFirestore(attemptResult).catch(err => console.warn('Record attempt error:', err));
+      if (shouldLogNewSecurityBreach) {
+        allocateGlobalSequentialSecurityIncidentId({
+          ownerUid: resolvedOwnerUid,
+          attemptId: attemptResult.attemptId,
+          contestId: attemptResult.contestId
+        })
+          .then((allocatedIncidentId) => {
+            const enrichedAttempt: QuizAttemptResult = {
+              ...attemptResult,
+              ...(allocatedIncidentId ? { securityIncidentId: allocatedIncidentId } : {}),
+              securityDeviceInfo: safeBreachDeviceInfo,
+              securityReviewStatus: 'Under Review'
+            };
+            try {
+              const newViolation = {
+                id: attemptResult.attemptId,
+                ...(allocatedIncidentId ? { incidentDisplayId: allocatedIncidentId } : {}),
+                attemptId: attemptResult.attemptId,
+                entryId: attemptResult.entryId,
+                contestId: attemptResult.contestId,
+                ownerUid: resolvedOwnerUid,
+                userId: canonicalUserId,
+                userEmail: resolvedUserEmail,
+                userName: userProfile.name || 'Contestant',
+                timestamp: breachTimestampFormatted,
+                submittedAt: attemptResult.submittedAt,
+                violationType: securityBreachReason || 'Proctor Violation: Window blur or tab switch detected',
+                severity: 'Critical (Disqualified)' as const,
+                actionTaken: 'Auto-submitted upon proctor violation',
+                deviceInfo: safeBreachDeviceInfo,
+                score: attemptResult.score,
+                totalQuestions: attemptResult.totalQuestions,
+                timeTakenSeconds: attemptResult.timeTakenSeconds,
+                settlementStatus: attemptResult.settlementStatus,
+                securityBreached: true,
+                status: 'Under Review' as const,
+                source: 'local' as const
+              };
+              const existingLogs = localStorage.getItem('quizkart_security_logs');
+              const parsed = existingLogs ? JSON.parse(existingLogs) : [];
+              const deduped = Array.isArray(parsed)
+                ? parsed.filter((item: any) => item && item.id !== newViolation.id && item.attemptId !== newViolation.attemptId)
+                : [];
+              localStorage.setItem('quizkart_security_logs', JSON.stringify([newViolation, ...deduped]));
+            } catch {}
+            return recordQuizAttemptInFirestore(enrichedAttempt);
+          })
+          .catch((err) => console.warn('Record security attempt error:', err));
+      } else {
+        // Save history persistently in Firestore
+        recordQuizAttemptInFirestore(attemptResult).catch(err => console.warn('Record attempt error:', err));
+      }
 
       // Store pending delayed payout (ensures prizes do not instantly credit on join)
       if (activeContest?.id && rewardAmount > 0 && (rewardType as string) === 'cashback') {
@@ -4330,12 +4638,29 @@ export default function App() {
         } catch {}
       }
 
-      setUserProfile(prev => ({
-        ...prev,
-        quizzesPlayed: prev.quizzesPlayed + 1,
-        productsWonCount: prev.productsWonCount + (rewardType === 'product' ? 1 : 0)
-        // Delayed payout: walletBalance and totalWonAmount are automatically transferred precisely 1 minute before contest ends
-      }));
+      setUserProfile(prev => {
+        const submitNowIso = new Date().toISOString();
+        const uniquePlayedIds = new Set(
+          userQuizAttempts
+            .filter(a => a && !a.isPracticeMode && !(a as any).isDemo && !String(a.attemptId || '').startsWith('ATT-DEMO-'))
+            .map(a => a.attemptId)
+        );
+        if (attemptResult?.attemptId) {
+          uniquePlayedIds.add(attemptResult.attemptId);
+        }
+        const nextPlayedCount = Math.max((Number(prev.quizzesPlayed) || 0) + 1, uniquePlayedIds.size);
+        const updatedProfile: UserProfile = {
+          ...prev,
+          quizzesPlayed: nextPlayedCount,
+          productsWonCount: (Number(prev.productsWonCount) || 0) + (rewardType === 'product' ? 1 : 0),
+          updatedAt: submitNowIso
+          // Delayed payout: walletBalance and totalWonAmount are automatically transferred precisely 1 minute before contest ends
+        };
+        try {
+          safeSetLocalStorageJson('quizkart_user_profile', updatedProfile);
+        } catch {}
+        return updatedProfile;
+      });
 
       setPoolData(prev => {
         const nextParticipants = prev.activeParticipants + 1;
@@ -4766,6 +5091,8 @@ export default function App() {
               } catch {}
               processedDepositTxIdsRef.current.clear();
               processedWithdrawalTxIdsRef.current.clear();
+              setDeposits([]);
+              setWithdrawals([]);
               setUserQuizAttempts([]);
               setIsUserAuthenticated(false);
               setCurrentTab('home');

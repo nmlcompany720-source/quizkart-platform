@@ -10,8 +10,8 @@ import {
 import { UserProfile, DepositRequest, WithdrawalRequest, SupportTicket } from '../types';
 import { soundFx } from '../utils/audio';
 import { compressImage } from '../utils/imageCompressor';
-import { formatDepositId, formatWithdrawalId, formatDepositTimestamp, getNextTicketId, formatTicketId } from '../utils/depositUtils';
-import { saveSupportTicketToFirestore } from '../firebase';
+import { formatDepositId, formatWithdrawalId, formatDepositTimestamp, getNextTicketId, formatTicketId, isTicketDeleted, mergeSupportTicketsList, getWithdrawalStatusMeta } from '../utils/depositUtils';
+import { auth, submitSupportTicketToFirestore, saveSupportTicketToFirestore, fetchSupportTicketsFromFirestore, subscribeToSupportTicketsFromFirestore } from '../firebase';
 
 interface SupportPageProps {
   userProfile?: UserProfile;
@@ -85,6 +85,8 @@ export const SupportPage: React.FC<SupportPageProps> = ({
     }
   })() || 'Valued Player';
 
+  const currentUid = auth.currentUser?.uid || userProfile?.uid || userProfile?.id || '';
+
   const [contactEmail, setContactEmail] = useState(currentEmail);
   const [contactPhone, setContactPhone] = useState(currentPhone);
 
@@ -93,7 +95,7 @@ export const SupportPage: React.FC<SupportPageProps> = ({
     if (currentPhone && !contactPhone) setContactPhone(currentPhone);
   }, [currentEmail, currentPhone]);
 
-  // Support Tickets from localStorage
+  // Support Tickets from localStorage + real-time Firestore user sync
   const [ticketsList, setTicketsList] = useState<SupportTicket[]>(() => {
     try {
       const raw = localStorage.getItem('quizkart_support_tickets');
@@ -118,15 +120,43 @@ export const SupportPage: React.FC<SupportPageProps> = ({
   useEffect(() => {
     window.addEventListener('storage', syncTickets);
     window.addEventListener('quizkart_support_tickets_updated', syncTickets);
+
+    const mergeRemoteTickets = (remoteTickets: SupportTicket[]) => {
+      if (!remoteTickets || remoteTickets.length === 0) return;
+      setTicketsList(prev => {
+        let localList = prev;
+        try {
+          const raw = localStorage.getItem('quizkart_support_tickets');
+          if (raw) localList = JSON.parse(raw);
+        } catch {}
+        const merged = mergeSupportTicketsList(localList, remoteTickets, isTicketDeleted);
+        try {
+          localStorage.setItem('quizkart_support_tickets', JSON.stringify(merged));
+        } catch {}
+        return merged;
+      });
+    };
+
+    const unsub = (currentEmail || currentUid)
+      ? subscribeToSupportTicketsFromFirestore(mergeRemoteTickets, {
+          ownerUid: currentUid,
+          userEmail: currentEmail
+        })
+      : () => {};
+
     return () => {
       window.removeEventListener('storage', syncTickets);
       window.removeEventListener('quizkart_support_tickets_updated', syncTickets);
+      unsub();
     };
-  }, []);
+  }, [currentEmail, currentUid]);
 
   const userTickets = ticketsList.filter(t => {
+    if (!t || !t.id || isTicketDeleted(t.id)) return false;
     if (!currentEmail) return true;
-    return (t.userEmail || '').trim().toLowerCase() === currentEmail;
+    const tEmail = (t.userEmail || '').trim().toLowerCase();
+    if (tEmail && tEmail !== currentEmail) return false;
+    return tEmail === currentEmail || Boolean(currentUid && (t.ownerUid === currentUid || t.userId === currentUid));
   });
 
   const hasUnreadAdminReply = userTickets.some(t => Boolean(t.adminReply) && !t.userReadAdminReply);
@@ -213,8 +243,8 @@ export const SupportPage: React.FC<SupportPageProps> = ({
     }
   };
 
-  // Submit Ticket handler with sequential QK-TK-1001 ID generation
-  const handleSubmitTicket = (e: React.FormEvent) => {
+  // Submit Ticket handler with collision-safe QK-TK-XXXX ID generation and Firestore sync
+  const handleSubmitTicket = async (e: React.FormEvent) => {
     e.preventDefault();
 
     if (!problemDescription.trim()) {
@@ -240,38 +270,74 @@ export const SupportPage: React.FC<SupportPageProps> = ({
     } catch {}
 
     const newTicketId = getNextTicketId(currentExistingTickets);
+    const nowMs = Date.now();
+    const cleanTicketEmail = contactEmail.trim().toLowerCase();
+    const trimmedDesc = problemDescription.trim();
 
     const newTicket: SupportTicket = {
       id: newTicketId,
+      ownerUid: currentUid || undefined,
+      userId: currentUid || undefined,
       userName: currentName,
-      userEmail: contactEmail.trim().toLowerCase(),
+      userEmail: cleanTicketEmail,
       userPhone: contactPhone.trim(),
       category: selectedCategory,
       relatedTransactionId: selectedTxId || undefined,
       relatedTransactionDetails: selectedTxDetails || undefined,
-      problemDescription: problemDescription.trim(),
+      problemDescription: trimmedDesc,
       screenshotUrl: screenshotUrl || undefined,
+      imageUrls: screenshotUrl ? [screenshotUrl] : undefined,
       status: 'Open',
-      createdAt: Date.now(),
-      userReadAdminReply: false
+      createdAt: nowMs,
+      updatedAt: new Date(nowMs).toISOString(),
+      userReadAdminReply: false,
+      messages: [
+        {
+          id: `init-${newTicketId}`,
+          sender: 'user',
+          senderName: currentName,
+          message: trimmedDesc,
+          timestamp: nowMs
+        }
+      ]
     };
 
     try {
       const updated = [newTicket, ...currentExistingTickets];
       localStorage.setItem('quizkart_support_tickets', JSON.stringify(updated));
       setTicketsList(updated);
-      saveSupportTicketToFirestore(newTicket).catch(() => {});
+
+      let finalTicket = newTicket;
+      try {
+        const cloudRes = await submitSupportTicketToFirestore(newTicket);
+        if (cloudRes?.ticket) {
+          finalTicket = cloudRes.ticket;
+          if (finalTicket.id !== newTicketId) {
+            const rawAfter = localStorage.getItem('quizkart_support_tickets');
+            const latestList: SupportTicket[] = rawAfter ? JSON.parse(rawAfter) : updated;
+            const reconciled = [
+              finalTicket,
+              ...latestList.filter((t) => t && t.id !== newTicketId && t.id !== finalTicket.id)
+            ];
+            localStorage.setItem('quizkart_support_tickets', JSON.stringify(reconciled));
+            setTicketsList(reconciled);
+          }
+        }
+      } catch {
+        saveSupportTicketToFirestore(newTicket).catch(() => {});
+      }
+
       window.dispatchEvent(new Event('quizkart_support_tickets_updated'));
 
       soundFx.playSuccess();
-      setTicketSubmitSuccess(newTicketId);
+      setTicketSubmitSuccess(finalTicket.id);
       setProblemDescription('');
       setScreenshotUrl('');
       setSelectedTxId('');
       setSelectedTxDetails('');
 
       if (onShowToast) {
-        onShowToast(`Ticket #${newTicketId} submitted! Support will respond shortly.`);
+        onShowToast(`Ticket #${finalTicket.id} submitted! Support will respond shortly.`);
       }
     } catch {
       if (onShowToast) onShowToast('Failed to save ticket. Please try again.');
@@ -512,7 +578,7 @@ export const SupportPage: React.FC<SupportPageProps> = ({
                     const fullId = formatWithdrawalId(w.id, globalIdx + 1);
                     const formattedTimestamp = formatDepositTimestamp(w.timestamp, (w as any).createdAt, (w as any).date);
                     const isSelected = selectedTxId === fullId || selectedTxId === w.id;
-                    const statusUpper = (w.status || '').toUpperCase();
+                    const statusMeta = getWithdrawalStatusMeta(w.status, w.payoutStatus);
 
                     return (
                       <div
@@ -551,12 +617,8 @@ export const SupportPage: React.FC<SupportPageProps> = ({
 
                         {/* Far Right: Status Badge */}
                         <div className="shrink-0 pl-3">
-                          <span className={`px-2.5 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider ${
-                            statusUpper === 'APPROVED' || statusUpper === 'SUCCESS' ? 'bg-emerald-100 text-emerald-800' :
-                            statusUpper === 'REJECTED' || statusUpper === 'CANCELLED' ? 'bg-rose-100 text-rose-800' :
-                            'bg-amber-100 text-amber-800'
-                          }`}>
-                            {w.status || 'pending'}
+                          <span className={`px-2.5 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider whitespace-nowrap ${statusMeta.badgeClass}`}>
+                            {statusMeta.label}
                           </span>
                         </div>
                       </div>
@@ -695,44 +757,42 @@ export const SupportPage: React.FC<SupportPageProps> = ({
             Step 3: Issue Details
           </label>
 
-          {/* Clean Centered Upload Box: ONLY Upload Icon inside, Sub-text Completely Removed */}
-          {(selectedCategory === 'Deposit Issue' || selectedCategory === 'Withdrawal Issue') && (
-            <div className="space-y-1.5">
-              {screenshotUrl ? (
-                <div className="relative w-full border border-slate-200 rounded-xl overflow-hidden p-2 bg-white" style={{ backgroundColor: '#FFFFFF' }}>
-                  <img 
-                    src={screenshotUrl} 
-                    alt="Attached Screenshot" 
-                    className="w-full max-h-48 object-contain rounded-lg bg-white" 
-                    style={{ backgroundColor: '#FFFFFF' }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setScreenshotUrl('')}
-                    className="absolute top-3 right-3 bg-rose-600 text-white rounded-full p-1 shadow-md hover:bg-rose-700 cursor-pointer"
-                    title="Remove Screenshot"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ) : (
-                <label 
-                  className="border-2 border-dashed border-slate-200 hover:border-[#4A7DF3] rounded-xl p-6 flex items-center justify-center cursor-pointer transition-colors w-full text-center"
+          {/* Clean Centered Upload Box: Available for all query categories including Other Query & Quiz Issue */}
+          <div className="space-y-1.5">
+            {screenshotUrl ? (
+              <div className="relative w-full border border-slate-200 rounded-xl overflow-hidden p-2 bg-white" style={{ backgroundColor: '#FFFFFF' }}>
+                <img 
+                  src={screenshotUrl} 
+                  alt="Attached Screenshot" 
+                  className="w-full max-h-48 object-contain rounded-lg bg-white" 
                   style={{ backgroundColor: '#FFFFFF' }}
-                  title="Upload screenshot"
+                />
+                <button
+                  type="button"
+                  onClick={() => setScreenshotUrl('')}
+                  className="absolute top-3 right-3 bg-rose-600 text-white rounded-full p-1 shadow-md hover:bg-rose-700 cursor-pointer"
+                  title="Remove Screenshot"
                 >
-                  <Upload className="w-6 h-6" style={{ color: '#4A7DF3' }} />
-                  <input 
-                    type="file" 
-                    accept="image/*" 
-                    onChange={handleScreenshotChange} 
-                    className="hidden" 
-                    disabled={isUploadingScreenshot}
-                  />
-                </label>
-              )}
-            </div>
-          )}
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <label 
+                className="border-2 border-dashed border-slate-200 hover:border-[#4A7DF3] rounded-xl p-6 flex items-center justify-center cursor-pointer transition-colors w-full text-center"
+                style={{ backgroundColor: '#FFFFFF' }}
+                title="Upload screenshot"
+              >
+                <Upload className="w-6 h-6" style={{ color: '#4A7DF3' }} />
+                <input 
+                  type="file" 
+                  accept="image/*" 
+                  onChange={handleScreenshotChange} 
+                  className="hidden" 
+                  disabled={isUploadingScreenshot}
+                />
+              </label>
+            )}
+          </div>
 
           {/* Problem Description Field */}
           <div className="space-y-1.5">

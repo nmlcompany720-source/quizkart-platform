@@ -17,7 +17,7 @@ import { ALL_COUNTRY_CALLING_CODES } from '../data/countryCallingCodes';
 import { DEFAULT_REGISTERED_USERS, isDemoSeedUser } from '../data/quizData';
 import { UserProfile } from '../types';
 import { LegalPolicyPage } from './LegalPolicyPage';
-import { fetchUserProfile } from '../firebase';
+import { fetchUserProfile, getLastUserLookupError, formatAuthOrRegistrationError } from '../firebase';
 
 const IMAGE_1_GRADIENT = 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)';
 
@@ -210,6 +210,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const countryDropdownRef = useRef<HTMLDivElement>(null);
+  const submitInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -225,6 +226,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (prefilledName) setName(prefilledName);
       if (prefilledCountryCode) setSelectedCountryCode(prefilledCountryCode);
       if (prefilledAvatar) setSelectedAvatar(prefilledAvatar);
+      submitInFlightRef.current = false;
     }
   }, [isOpen, initialStep, prefilledEmail, prefilledName, prefilledMobile, prefilledCountryCode, prefilledAvatar]);
 
@@ -323,8 +325,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     // Check if the entered email exists in local database or centralized Firestore
     setIsSubmitting(true);
     let existingUser = findExistingUserByEmail(trimmedEmail);
+    let lookupFailureMessage: string | null = null;
     try {
       const cloudUser = await fetchUserProfile('', trimmedEmail);
+      const lookupErr = getLastUserLookupError();
       if (cloudUser) {
         if ((cloudUser as any).isDeleted || cloudUser.status === 'deleted' || Boolean((cloudUser as any).deletedAt) || isAccountDeletedWithin30Days(trimmedEmail)) {
           setIsSubmitting(false);
@@ -339,8 +343,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             email: (cloudUser.email || trimmedEmail).trim()
           };
         }
+      } else if (!existingUser && lookupErr) {
+        // Never treat a quota or network lookup failure as a brand-new registration
+        lookupFailureMessage = lookupErr.message || 'Unable to verify account right now. Please try again.';
       }
-    } catch {}
+    } catch (err: any) {
+      if (!existingUser) {
+        lookupFailureMessage = formatAuthOrRegistrationError(err, 'lookup');
+      }
+    }
     setIsSubmitting(false);
 
     if (existingUser) {
@@ -349,6 +360,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setMatchedDatabaseUser(existingUser);
       setPassword('');
       setStep(2);
+    } else if (lookupFailureMessage) {
+      setAuthError(lookupFailureMessage);
+      soundFx.playWrong();
     } else {
       // NEW USER REGISTRATION: Require Terms & Privacy checkbox before allowing user to proceed
       if (!agreedToTerms) {
@@ -366,6 +380,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   // Step 2: Password / Account Creation Submit
   const handlePasswordNext = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current || isSubmitting) return;
     setAuthError(null);
 
     const trimmedEmail = selectedEmail.trim();
@@ -398,7 +413,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           return;
         }
 
-        // Password matches! Authenticate and redirect directly to the main dashboard (skip Profile Setup screen completely)
+        // Password matches! Authenticate existing account without triggering a new registration write failure
+        submitInFlightRef.current = true;
         setIsSubmitting(true);
         soundFx.playClick();
         try {
@@ -413,10 +429,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           });
           soundFx.playSuccess();
           setIsSubmitting(false);
+          submitInFlightRef.current = false;
           onClose();
         } catch (err: any) {
           setIsSubmitting(false);
-          setAuthError(err?.message || 'Login failed. Please try again.');
+          submitInFlightRef.current = false;
+          setAuthError(formatAuthOrRegistrationError(err, 'login'));
           soundFx.playWrong();
         }
         return;
@@ -458,6 +476,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   // Step 3: Final Sign Up Submission (Only for New Users)
   const handleFinalSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current || isSubmitting) return;
     setAuthError(null);
 
     if (!agreedToTerms) {
@@ -485,6 +504,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
+    submitInFlightRef.current = true;
     setIsSubmitting(true);
     soundFx.playClick();
 
@@ -501,10 +521,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         });
         soundFx.playSuccess();
         setIsSubmitting(false);
+        submitInFlightRef.current = false;
         onClose();
       } catch (err: any) {
         setIsSubmitting(false);
-        setAuthError(err?.message || 'Failed to complete registration. Please try again.');
+        submitInFlightRef.current = false;
+        setAuthError(formatAuthOrRegistrationError(err, 'register'));
         soundFx.playWrong();
       }
     }, 800);

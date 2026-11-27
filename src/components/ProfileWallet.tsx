@@ -26,6 +26,7 @@ import { DepositPage } from './DepositPage';
 import { WithdrawModal } from './WithdrawModal';
 import { TransactionHistoryPage } from './TransactionHistoryPage';
 import { contestBackend } from '../backend/contestEngine';
+import { syncUserProfile } from '../firebase';
 
 const ITEMS_PER_PAGE = 3;
 const BRAND_GRADIENT = 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)';
@@ -84,7 +85,7 @@ const AVATAR_PRESETS = [
 
 interface ProfileWalletProps {
   userProfile: UserProfile;
-  onUpdateProfile: (profile: UserProfile) => void;
+  onUpdateProfile: (profile: UserProfile, options?: { skipCloudProfileSync?: boolean; previousEmail?: string }) => void;
   onEnterQuiz: () => void;
   isQuizActive: boolean;
   currentUser?: { uid: string; displayName: string | null; email: string | null; photoURL?: string | null } | null;
@@ -93,7 +94,7 @@ interface ProfileWalletProps {
   deposits?: DepositRequest[];
   onAddDeposit?: (deposit: Omit<DepositRequest, 'id' | 'timestamp' | 'status'>) => void;
   withdrawals?: WithdrawalRequest[];
-  onAddWithdrawal?: (withdrawal: Omit<WithdrawalRequest, 'id' | 'timestamp' | 'status'>) => void;
+  onAddWithdrawal?: (withdrawal: Omit<WithdrawalRequest, 'id' | 'timestamp' | 'status'>) => Promise<{ success: boolean; error?: string; withdrawal?: WithdrawalRequest } | void | undefined> | void;
   quizAttempts?: QuizAttemptResult[];
   onOpenDeposit?: () => void;
   onOpenWithdraw?: () => void;
@@ -398,15 +399,14 @@ export const ProfileWallet: React.FC<ProfileWalletProps> = ({
     setIsSaving(true);
     setEditError(null);
 
-    // 1-second smooth spinning loader simulation
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-
+    const nowIso = new Date().toISOString();
     const updatedProfile: UserProfile = {
       ...userProfile,
       name: editName.trim(),
       mobile: cleanMobile,
       countryCode: selectedCountryCode,
       avatarUrl: editAvatar.trim() || undefined,
+      updatedAt: nowIso,
       address: {
         ...userProfile.address,
         fullName: editName.trim(),
@@ -415,10 +415,20 @@ export const ProfileWallet: React.FC<ProfileWalletProps> = ({
     };
 
     try {
-      localStorage.setItem('quizkart_user_profile', JSON.stringify(updatedProfile));
-    } catch {}
+      await syncUserProfile(updatedProfile, {
+        throwOnError: true,
+        previousEmail: userProfile.email
+      });
+    } catch (err: any) {
+      setEditError(err?.message || 'Failed to save profile to database. Please try again.');
+      setIsSaving(false);
+      return;
+    }
 
-    onUpdateProfile(updatedProfile);
+    onUpdateProfile(updatedProfile, {
+      skipCloudProfileSync: true,
+      previousEmail: userProfile.email
+    });
     soundFx.playSuccess();
     setIsSaving(false);
     setIsEditProfileOpen(false);
@@ -436,46 +446,80 @@ export const ProfileWallet: React.FC<ProfileWalletProps> = ({
   const currentId = userProfile?.id || userProfile?.customUserId || '';
   const currentEmail = (userProfile?.email || currentUser?.email || '').trim().toLowerCase();
 
-  // Fallback to local storage cache to guarantee 100% data integrity & persistence
-  const allRawAttempts: QuizAttemptResult[] = (quizAttempts && quizAttempts.length > 0)
-    ? quizAttempts
-    : (() => {
-        try {
-          const stored = localStorage.getItem('quizkart_user_quiz_attempts');
-          if (stored) return JSON.parse(stored);
-        } catch {}
-        return [];
-      })();
-
-  const effectiveAttempts: QuizAttemptResult[] = allRawAttempts
-    .filter(item => {
-      if (!item) return false;
-      if (currentUid && (item.ownerUid === currentUid || item.userId === currentUid)) return true;
-      if (currentId && (item.ownerUid === currentId || item.userId === currentId)) return true;
-      if (currentEmail && item.userEmail && item.userEmail.trim().toLowerCase() === currentEmail) return true;
-      return false;
-    })
-    .map(item => {
-      if (item.contestId && contestBackend.isContestSettled(item.contestId)) {
-        const disbursements = contestBackend.getContestDisbursements(item.contestId);
-        const matchingDisb = disbursements.find(d => 
-          (item.entryId && d.entryId === item.entryId) ||
-          (item.ownerUid && (d.ownerUid === item.ownerUid || d.ownerUid === item.ownerUid.replace(/^usr-/, ''))) ||
-          (item.userId && (d.ownerUid === item.userId || d.ownerUid === item.userId.replace(/^usr-/, ''))) ||
-          (item.userEmail && d.ownerUid && d.ownerUid.toLowerCase().includes(item.userEmail.replace(/[^a-zA-Z0-9]/g, '_')))
-        );
-        const prize = matchingDisb ? matchingDisb.prizeRupees : 0;
-        return {
-          ...item,
-          settlementStatus: 'settled' as const,
-          finalPrizeRupees: prize,
-          rewardAmount: prize,
-          rank: matchingDisb ? matchingDisb.rank : (item.rank || 1)
-        };
+  // Merge cloud + email-isolated local caches without any time expiry so lifetime history never disappears
+  const allRawAttempts: QuizAttemptResult[] = useMemo(() => {
+    const map = new Map<string, QuizAttemptResult>();
+    const ingest = (list: any[]) => {
+      if (!Array.isArray(list)) return;
+      list.forEach((item) => {
+        if (!item || !item.attemptId) return;
+        const existing = map.get(item.attemptId);
+        if (!existing) {
+          map.set(item.attemptId, item);
+        } else {
+          const preferItem =
+            (item.settlementStatus === 'settled' && existing.settlementStatus !== 'settled') ||
+            ((Number(item.finalPrizeRupees) || 0) > (Number(existing.finalPrizeRupees) || 0));
+          map.set(item.attemptId, preferItem ? { ...existing, ...item } : { ...item, ...existing });
+        }
+      });
+    };
+    try {
+      if (currentEmail) {
+        const emailStored = localStorage.getItem(`quizkart_user_quiz_attempts_${currentEmail}`);
+        if (emailStored) ingest(JSON.parse(emailStored));
       }
-      return item;
-    })
-    .filter((item): item is QuizAttemptResult => Boolean(item));
+      const stored = localStorage.getItem('quizkart_user_quiz_attempts');
+      if (stored) ingest(JSON.parse(stored));
+    } catch {}
+    if (quizAttempts && quizAttempts.length > 0) ingest(quizAttempts);
+    return Array.from(map.values()).sort((a, b) => {
+      const timeA = new Date(a.submittedAt || 0).getTime();
+      const timeB = new Date(b.submittedAt || 0).getTime();
+      return timeB - timeA;
+    });
+  }, [quizAttempts, currentEmail]);
+
+  const effectiveAttempts: QuizAttemptResult[] = useMemo(() => {
+    return allRawAttempts
+      .filter(item => {
+        if (!item) return false;
+        const itemEmail = (item.userEmail || '').trim().toLowerCase();
+        if (currentEmail && itemEmail && itemEmail !== currentEmail) return false;
+        if (currentEmail && itemEmail === currentEmail) return true;
+        if (currentUid && (item.ownerUid === currentUid || item.userId === currentUid)) return true;
+        if (currentId && (item.ownerUid === currentId || item.userId === currentId)) return true;
+        return false;
+      })
+      .map(item => {
+        if (item.contestId && contestBackend.isContestSettled(item.contestId)) {
+          const disbursements = contestBackend.getContestDisbursements(item.contestId);
+          const matchingDisb = disbursements.find(d => 
+            (item.entryId && d.entryId === item.entryId) ||
+            (item.ownerUid && (d.ownerUid === item.ownerUid || d.ownerUid === item.ownerUid.replace(/^usr-/, ''))) ||
+            (item.userId && (d.ownerUid === item.userId || d.ownerUid === item.userId.replace(/^usr-/, ''))) ||
+            (item.userEmail && d.ownerUid && d.ownerUid.toLowerCase().includes(item.userEmail.replace(/[^a-zA-Z0-9]/g, '_')))
+          );
+          const prize = matchingDisb ? matchingDisb.prizeRupees : 0;
+          return {
+            ...item,
+            settlementStatus: 'settled' as const,
+            finalPrizeRupees: prize,
+            rewardAmount: prize,
+            rank: matchingDisb ? matchingDisb.rank : (item.rank || 1)
+          };
+        }
+        return item;
+      })
+      .filter((item): item is QuizAttemptResult => Boolean(item));
+  }, [allRawAttempts, currentUid, currentId, currentEmail]);
+
+  const lifetimeQuizzesPlayed = useMemo(() => {
+    const realUniqueAttempts = effectiveAttempts.filter(
+      (att) => att && !att.isPracticeMode && !(att as any).isDemo && !String(att.attemptId || '').startsWith('ATT-DEMO-')
+    );
+    return Math.max(Number(userProfile.quizzesPlayed) || 0, realUniqueAttempts.length);
+  }, [effectiveAttempts, userProfile.quizzesPlayed]);
 
   // Authoritative settled winnings derived strictly from settled contest disbursements
   const userSettledWinnings = useMemo(() => {
@@ -691,7 +735,7 @@ export const ProfileWallet: React.FC<ProfileWalletProps> = ({
               <span>PLAYED</span>
             </span>
             <span className="text-base sm:text-xl md:text-2xl font-black text-[#1E293B] mt-1">
-              {userProfile.quizzesPlayed ?? 0}
+              {lifetimeQuizzesPlayed}
             </span>
           </div>
         </div>
@@ -1035,13 +1079,12 @@ export const ProfileWallet: React.FC<ProfileWalletProps> = ({
           withdrawals,
           effectiveTotalWon,
           currentWalletBalance,
-          effectiveAttempts
+          effectiveAttempts,
+          { entryFeesSpentOnWinnings: userProfile.winningsSpentOnEntries }
         ).withdrawableBalance}
         userName={userProfile.name}
         userPhone={userProfile.mobile}
-        onSubmitWithdrawal={(wth) => {
-          onAddWithdrawal?.(wth);
-        }}
+        onSubmitWithdrawal={(wth) => onAddWithdrawal?.(wth)}
       />
 
       {/* ------------------------------------------------------------- */}

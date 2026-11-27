@@ -27,6 +27,16 @@ export interface Question {
   subject?: string;
   blockNumber?: number;
   isDynamicBlock?: boolean;
+  sourceLanguage?: 'en' | 'hi';
+  questionEn?: string;
+  questionHi?: string;
+  optionsEn?: [string, string, string, string];
+  optionsHi?: [string, string, string, string];
+  explanationEn?: string;
+  explanationHi?: string;
+  translationStatus?: 'complete' | 'partial' | 'failed' | 'pending';
+  translationError?: string;
+  translatedAt?: string;
 }
 
 export interface UserAddress {
@@ -79,6 +89,7 @@ export interface UserProfile {
   walletBalance: number;
   quizzesPlayed: number;
   totalWonAmount: number;
+  winningsSpentOnEntries?: number;
   productsWonCount: number;
   isRegistered: boolean;
   avatarUrl?: string;
@@ -246,10 +257,25 @@ export interface QuizAttemptResult {
   upiId?: string;
   securityBreached?: boolean;
   securityBreachReason?: string;
+  securityIncidentId?: string;
+  securityDeviceInfo?: string;
+  securityDeviceModel?: string;
+  securityReviewStatus?: 'Under Review' | 'Reviewed' | 'Cleared' | 'Disqualified';
+  securityReviewedBy?: string;
+  securityReviewedAt?: string;
+  securityReviewAction?: 'confirm_disqualification' | 'clear_violation' | 'keep_under_review';
+  securityReviewNote?: string;
   title?: string;
   submittedAt?: string;
   contestId?: string;
+  competitionId?: string;
+  quizId?: string;
+  correctAnswers?: number;
+  wrongAnswers?: number;
+  accuracy?: number;
   questions?: Question[];
+  isPracticeMode?: boolean;
+  isDemo?: boolean;
 }
 
 export interface DailyPrizeItem {
@@ -281,15 +307,38 @@ export interface PoolEconomics {
 
 export interface SecurityViolationLog {
   id: string;
+  incidentDisplayId?: string;
+  attemptId?: string;
+  entryId?: string;
+  contestId?: string;
+  ownerUid?: string;
+  userId?: string;
+  userEmail?: string;
   userName: string;
   phone?: string;
   city?: string;
   timestamp: string;
+  submittedAt?: string;
   violationType: string;
   severity: 'Critical (Disqualified)' | 'High (Forced Termination)' | 'Warning';
   actionTaken: string;
   deviceInfo: string;
-  status: 'Flagged' | 'Reviewed' | 'Dismissed';
+  deviceModel?: string;
+  ipAddress?: string;
+  score?: number;
+  totalQuestions?: number;
+  timeTakenSeconds?: number;
+  settlementStatus?: 'pending' | 'settled';
+  securityBreached?: boolean;
+  status: 'Flagged' | 'Reviewed' | 'Dismissed' | 'Under Review' | 'Cleared' | 'Disqualified';
+  reviewedBy?: string;
+  reviewedAt?: string;
+  reviewAction?: 'confirm_disqualification' | 'clear_violation' | 'keep_under_review';
+  reviewNote?: string;
+  source?: 'firestore' | 'local';
+  isDemo?: boolean;
+  isTest?: boolean;
+  isSimulated?: boolean;
 }
 
 export type PoolBreakdown = PoolEconomics;
@@ -313,6 +362,11 @@ export interface DepositRequest {
   createdAt?: string;
   status: 'pending' | 'approved' | 'rejected' | 'cancelled';
   updatedAt?: string;
+  adminActionBy?: string;
+  adminActionAt?: string;
+  approvedAt?: string;
+  rejectedAt?: string;
+  cancelledAt?: string;
   walletCredited?: boolean;
   walletCreditedAmount?: number;
   creditedAt?: string;
@@ -336,8 +390,15 @@ export interface WithdrawalRequest {
   timestamp: string;
   date?: string;
   createdAt?: string;
-  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  status: 'pending' | 'approved' | 'processing' | 'completed' | 'success' | 'paid' | 'rejected' | 'cancelled';
+  payoutStatus?: 'pending' | 'processing' | 'completed' | 'failed' | 'refunded';
   referenceId?: string;
+  adminActionBy?: string;
+  adminActionAt?: string;
+  approvedAt?: string;
+  rejectedAt?: string;
+  cancelledAt?: string;
+  completedAt?: string;
   updatedAt?: string;
   walletDeducted?: boolean;
   walletDeductedAmount?: number;
@@ -356,6 +417,8 @@ export interface ChatMessage {
 
 export interface SupportTicket {
   id: string;
+  ownerUid?: string;
+  userId?: string;
   userName: string;
   userEmail: string;
   userPhone: string;
@@ -364,8 +427,10 @@ export interface SupportTicket {
   relatedTransactionDetails?: string;
   problemDescription: string;
   screenshotUrl?: string;
+  imageUrls?: string[];
   status: 'Open' | 'In Progress' | 'Resolved';
   createdAt: number;
+  updatedAt?: string;
   adminReply?: string;
   adminRepliedAt?: number;
   adminName?: string;
@@ -403,6 +468,9 @@ export interface ContestEntry {
   totalQuestions?: number;
   correctCount?: number;
   wrongCount?: number;
+  accuracy?: number;
+  quizId?: string;
+  attemptId?: string;
   timeTakenSeconds?: number;
   answers?: Record<number, number>;
   rank?: number;

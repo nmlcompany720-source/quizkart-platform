@@ -77,7 +77,7 @@ function resolveStoredPassword(profile: UserProfile): string {
 
 interface EditProfilePageProps {
   userProfile: UserProfile;
-  onUpdateProfile: (profile: UserProfile) => void;
+  onUpdateProfile: (profile: UserProfile, options?: { skipCloudProfileSync?: boolean; previousEmail?: string }) => void;
   onBack: () => void;
   onRedirectToChangeEmail?: () => void;
   currentUser?: User | null;
@@ -90,22 +90,32 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
   onRedirectToChangeEmail,
   currentUser
 }) => {
+  const getMatchingLocalProfile = (): Partial<UserProfile> => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('quizkart_user_profile') || '{}');
+      const savedEmail = (saved?.email || '').trim().toLowerCase();
+      const propEmail = (userProfile?.email || '').trim().toLowerCase();
+      if (savedEmail && propEmail && savedEmail !== propEmail) {
+        return {};
+      }
+      return saved || {};
+    } catch {
+      return {};
+    }
+  };
+
   // Guarantee persistent initial values so user details never clear or reset automatically
   const [editName, setEditName] = useState<string>(() => {
     if (userProfile.name && userProfile.name.trim()) return userProfile.name;
-    try {
-      const saved = JSON.parse(localStorage.getItem('quizkart_user_profile') || '{}');
-      if (saved.name) return saved.name;
-    } catch {}
+    const saved = getMatchingLocalProfile();
+    if (saved.name) return saved.name;
     return currentUser?.displayName || 'Rahul Sen';
   });
 
   const [editMobile, setEditMobile] = useState<string>(() => {
     if (userProfile.mobile && userProfile.mobile.trim()) return userProfile.mobile;
-    try {
-      const saved = JSON.parse(localStorage.getItem('quizkart_user_profile') || '{}');
-      if (saved.mobile) return saved.mobile;
-    } catch {}
+    const saved = getMatchingLocalProfile();
+    if (saved.mobile) return saved.mobile;
     return '9876543210';
   });
 
@@ -115,10 +125,8 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
 
   const [editAvatar, setEditAvatar] = useState<string>(() => {
     if (userProfile.avatarUrl && userProfile.avatarUrl.trim()) return userProfile.avatarUrl;
-    try {
-      const saved = JSON.parse(localStorage.getItem('quizkart_user_profile') || '{}');
-      if (saved.avatarUrl) return saved.avatarUrl;
-    } catch {}
+    const saved = getMatchingLocalProfile();
+    if (saved.avatarUrl) return saved.avatarUrl;
     return currentUser?.photoURL || AVATAR_PRESETS[0];
   });
 
@@ -151,22 +159,36 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const countryDropdownRef = useRef<HTMLDivElement>(null);
+  const userProfileRef = useRef<UserProfile>(userProfile);
+  userProfileRef.current = userProfile;
+  const hasEditedRef = useRef<boolean>(false);
+  const lastIdentityKeyRef = useRef<string>(`${userProfile.uid || ''}:${(userProfile.email || '').toLowerCase()}`);
 
-  // Sync non-empty updates if userProfile changes (e.g., after email change redirect) without ever clearing user fields
+  // Sync updates when userProfile loads/changes without overwriting active unsaved user edits
   useEffect(() => {
+    const identityKey = `${userProfile.uid || ''}:${(userProfile.email || '').toLowerCase()}`;
+    const identityChanged = identityKey !== lastIdentityKeyRef.current;
+    if (identityChanged) {
+      lastIdentityKeyRef.current = identityKey;
+      hasEditedRef.current = false;
+    }
+
     if (userProfile.name && userProfile.name.trim()) {
-      setEditName((prev) => prev || userProfile.name);
+      setEditName((prev) => (!hasEditedRef.current || identityChanged || !prev ? userProfile.name : prev));
     }
     if (userProfile.mobile && userProfile.mobile.trim()) {
-      setEditMobile((prev) => prev || userProfile.mobile);
+      setEditMobile((prev) => (!hasEditedRef.current || identityChanged || !prev ? userProfile.mobile : prev));
+    }
+    if (userProfile.countryCode && userProfile.countryCode.trim()) {
+      setSelectedCountryCode((prev) => (!hasEditedRef.current || identityChanged || !prev ? userProfile.countryCode! : prev));
     }
     if (userProfile.avatarUrl && userProfile.avatarUrl.trim()) {
-      setEditAvatar((prev) => prev || userProfile.avatarUrl!);
+      setEditAvatar((prev) => (!hasEditedRef.current || identityChanged || !prev ? userProfile.avatarUrl! : prev));
     }
     if (userProfile.email && userProfile.email.trim() && !isEmailUnlocked) {
-      setEditEmail(userProfile.email);
+      setEditEmail((prev) => (!hasEditedRef.current || identityChanged || !prev ? userProfile.email : prev));
     }
-  }, [userProfile.name, userProfile.mobile, userProfile.avatarUrl, userProfile.email, isEmailUnlocked]);
+  }, [userProfile.uid, userProfile.name, userProfile.mobile, userProfile.countryCode, userProfile.avatarUrl, userProfile.email, isEmailUnlocked]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -222,14 +244,15 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
             const normalizedId = clean.startsWith('QK-') ? clean : `QK-${clean}`;
             setFirestoreCustomUserId(normalizedId);
 
-            // Synchronize with parent userProfile state without resetting other fields
-            if (userProfile && (userProfile.customUserId !== normalizedId || userProfile.id !== normalizedId)) {
+            // Synchronize with latest parent userProfile state without overwriting newly edited fields
+            const latestProf = userProfileRef.current;
+            if (latestProf && (latestProf.customUserId !== normalizedId || latestProf.id !== normalizedId)) {
               onUpdateProfile({
-                ...userProfile,
+                ...latestProf,
                 id: normalizedId,
                 customUserId: normalizedId,
-                userNumber: typeof data?.userNumber === 'number' ? data.userNumber : userProfile.userNumber
-              });
+                userNumber: typeof data?.userNumber === 'number' ? data.userNumber : latestProf.userNumber
+              }, { skipCloudProfileSync: true });
             }
             return;
           }
@@ -279,6 +302,7 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
     try {
       soundFx.playClick();
       const compressedDataUrl = await compressImage(file, 400, 400, 0.85);
+      hasEditedRef.current = true;
       setEditAvatar(compressedDataUrl);
       setEditError(null);
     } catch {
@@ -322,62 +346,47 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
     setIsSavingPassword(true);
     soundFx.playClick();
 
-    setTimeout(async () => {
-      const cleanNewPass = newPasswordInput.trim();
-      const updatedProfile: UserProfile = {
-        ...userProfile,
-        id: displayRegistrationId,
-        name: editName.trim() || userProfile.name,
-        mobile: editMobile.replace(/\D/g, '') || userProfile.mobile,
-        countryCode: selectedCountryCode,
-        avatarUrl: editAvatar,
-        passwordStatus: cleanNewPass,
-        hasPassword: true,
-        isRegistered: true
-      };
+    const latestSnap = userProfileRef.current || userProfile;
+    const cleanNewPass = newPasswordInput.trim();
+    const nowIso = new Date().toISOString();
+    const cleanEmail = ((editEmail && editEmail.trim()) ? editEmail.trim() : latestSnap.email || '').toLowerCase();
+    const updatedProfile: UserProfile = {
+      ...latestSnap,
+      id: displayRegistrationId || latestSnap.id,
+      customUserId: displayRegistrationId || latestSnap.customUserId || latestSnap.id,
+      name: editName.trim() || latestSnap.name,
+      email: cleanEmail || latestSnap.email,
+      mobile: editMobile.replace(/\D/g, '') || latestSnap.mobile,
+      countryCode: selectedCountryCode,
+      avatarUrl: editAvatar,
+      passwordStatus: cleanNewPass,
+      hasPassword: true,
+      isRegistered: true,
+      updatedAt: nowIso
+    };
 
-      onUpdateProfile(updatedProfile);
-      try {
-        localStorage.setItem('quizkart_user_profile', JSON.stringify(updatedProfile));
-        localStorage.setItem('quizkart_profile_manually_saved', 'true');
-
-        // Synchronize new password to Admin Panel registered users database
-        const rawUsers = localStorage.getItem('quizkart_registered_users');
-        const list: UserProfile[] = rawUsers ? JSON.parse(rawUsers) : [...DEFAULT_REGISTERED_USERS];
-        if (Array.isArray(list)) {
-          const idx = list.findIndex(
-            (u) =>
-              u &&
-              ((u.id && updatedProfile.id && u.id === updatedProfile.id) ||
-                (u.email && updatedProfile.email && u.email.toLowerCase() === updatedProfile.email.toLowerCase()))
-          );
-          if (idx >= 0) {
-            list[idx] = {
-              ...list[idx],
-              ...updatedProfile,
-              passwordStatus: cleanNewPass,
-              hasPassword: true
-            };
-          } else {
-            list.unshift(updatedProfile);
-          }
-          localStorage.setItem('quizkart_registered_users', JSON.stringify(list));
-        }
-      } catch {}
-
-      try {
-        await syncUserProfile(updatedProfile);
-      } catch {}
-
+    try {
+      await syncUserProfile(updatedProfile, {
+        throwOnError: true,
+        previousEmail: latestSnap.email
+      });
+    } catch (err: any) {
       setIsSavingPassword(false);
-      setIsPasswordViewOpen(false);
-      setCurrentPasswordInput('');
-      setNewPasswordInput('');
-      setConfirmNewPasswordInput('');
-      setEditSuccessMsg('Password updated and synchronized with Admin Panel!');
-      setTimeout(() => setEditSuccessMsg(null), 3500);
-      soundFx.playSuccess();
-    }, 600);
+      setPasswordError(err?.message || 'Failed to update password in database. Please try again.');
+      soundFx.playWrong();
+      return;
+    }
+
+    onUpdateProfile(updatedProfile, { skipCloudProfileSync: true, previousEmail: latestSnap.email });
+    hasEditedRef.current = false;
+    setIsSavingPassword(false);
+    setIsPasswordViewOpen(false);
+    setCurrentPasswordInput('');
+    setNewPasswordInput('');
+    setConfirmNewPasswordInput('');
+    setEditSuccessMsg('Password updated and synchronized with Admin Panel!');
+    setTimeout(() => setEditSuccessMsg(null), 3500);
+    soundFx.playSuccess();
   };
 
   // Save Edit Profile Handler
@@ -385,7 +394,9 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
     e.preventDefault();
     if (isSaving) return;
 
-    if (!editName.trim()) {
+    const latestSnap = userProfileRef.current || userProfile;
+    const trimmedName = editName.trim();
+    if (!trimmedName) {
       setEditError('Please enter your full name');
       return;
     }
@@ -396,64 +407,64 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
       return;
     }
 
+    const cleanEmail = ((editEmail && editEmail.trim()) ? editEmail.trim() : latestSnap.email || '').toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setEditError('Please enter a valid email address');
+      return;
+    }
+
     setIsSaving(true);
     setEditError(null);
     soundFx.playClick();
 
-    setTimeout(async () => {
-      const updated: UserProfile = {
-        ...userProfile,
-        id: displayRegistrationId || userProfile.id,
-        uid: userProfile.uid || currentUser?.uid || userProfile.id || displayRegistrationId,
-        customUserId: displayRegistrationId || userProfile.customUserId || userProfile.id,
-        name: editName.trim(),
-        email: (editEmail && editEmail.trim()) ? editEmail.trim() : userProfile.email,
-        mobile: cleanMobile,
-        countryCode: selectedCountryCode,
-        avatarUrl: editAvatar,
-        passwordStatus: resolveStoredPassword(userProfile),
-        hasPassword: true,
-        isRegistered: true,
-        address: {
-          ...userProfile.address,
-          fullName: editName.trim(),
-          phoneNumber: cleanMobile
-        }
-      };
-
-      onUpdateProfile(updated);
-      try {
-        localStorage.setItem('quizkart_user_profile', JSON.stringify(updated));
-        localStorage.setItem('quizkart_profile_manually_saved', 'true');
-
-        const rawUsers = localStorage.getItem('quizkart_registered_users');
-        const list: UserProfile[] = rawUsers ? JSON.parse(rawUsers) : [...DEFAULT_REGISTERED_USERS];
-        if (Array.isArray(list)) {
-          const idx = list.findIndex(
-            (u) =>
-              u &&
-              ((u.id && updated.id && u.id === updated.id) ||
-                (u.email && updated.email && u.email.toLowerCase() === updated.email.toLowerCase()))
-          );
-          if (idx >= 0) {
-            list[idx] = { ...list[idx], ...updated };
-          } else {
-            list.unshift(updated);
-          }
-          localStorage.setItem('quizkart_registered_users', JSON.stringify(list));
-        }
-      } catch {}
-
-      try {
-        await syncUserProfile(updated);
-      } catch (err) {
-        console.warn('Could not sync updated profile to Firestore:', err);
+    const nowIso = new Date().toISOString();
+    const resolvedId = displayRegistrationId || latestSnap.id;
+    const resolvedCustomId = displayRegistrationId || latestSnap.customUserId || latestSnap.id;
+    const resolvedUid = latestSnap.uid || currentUser?.uid || latestSnap.id || displayRegistrationId || '';
+    const updated: UserProfile = {
+      ...latestSnap,
+      id: resolvedId,
+      uid: resolvedUid,
+      customUserId: resolvedCustomId,
+      name: trimmedName,
+      email: cleanEmail,
+      mobile: cleanMobile,
+      countryCode: selectedCountryCode,
+      avatarUrl: editAvatar,
+      passwordStatus: resolveStoredPassword(latestSnap),
+      hasPassword: true,
+      isRegistered: true,
+      updatedAt: nowIso,
+      address: {
+        ...latestSnap.address,
+        fullName: trimmedName,
+        phoneNumber: cleanMobile
       }
+    };
 
+    try {
+      await syncUserProfile(updated, {
+        throwOnError: true,
+        previousEmail: latestSnap.email
+      });
+    } catch (err: any) {
+      console.warn('Could not sync updated profile to Firestore:', err);
       setIsSaving(false);
-      soundFx.playSuccess();
-      onBack();
-    }, 800);
+      setEditError(err?.message || 'Unable to save profile updates to database. Please try again.');
+      soundFx.playWrong();
+      return;
+    }
+
+    hasEditedRef.current = false;
+    onUpdateProfile(updated, {
+      skipCloudProfileSync: true,
+      previousEmail: latestSnap.email
+    });
+
+    setIsSaving(false);
+    setIsEmailUnlocked(false);
+    soundFx.playSuccess();
+    onBack();
   };
 
   const filteredCountries = ALL_COUNTRY_CALLING_CODES.filter(
@@ -781,6 +792,7 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
                           type="button"
                           onClick={() => {
                             soundFx.playClick();
+                            hasEditedRef.current = true;
                             setEditAvatar(url);
                           }}
                           className={`relative aspect-square rounded-2xl p-[2.5px] transition-all duration-200 cursor-pointer flex items-center justify-center ${
@@ -842,7 +854,10 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
                     value={editName}
                     onFocus={() => setFocusedField('name')}
                     onBlur={() => setFocusedField(null)}
-                    onChange={(e) => setEditName(e.target.value)}
+                    onChange={(e) => {
+                      hasEditedRef.current = true;
+                      setEditName(e.target.value);
+                    }}
                     placeholder="Enter your full name"
                     style={{ backgroundColor: '#FFFFFF' }}
                     className={`pure-white-input w-full pl-10 pr-4 py-3 bg-white rounded-[10px] text-xs sm:text-sm text-slate-900 placeholder-slate-400 font-semibold outline-none transition-all ${
@@ -898,6 +913,7 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
                             key={`${item.code}-${item.name}`}
                             type="button"
                             onClick={() => {
+                              hasEditedRef.current = true;
                               setSelectedCountryCode(item.code);
                               setIsCountryDropdownOpen(false);
                               setCountrySearch('');
@@ -943,7 +959,10 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
                       value={editMobile}
                       onFocus={() => setFocusedField('mobile')}
                       onBlur={() => setFocusedField(null)}
-                      onChange={(e) => setEditMobile(e.target.value.replace(/[^0-9]/g, ''))}
+                      onChange={(e) => {
+                        hasEditedRef.current = true;
+                        setEditMobile(e.target.value.replace(/[^0-9]/g, ''));
+                      }}
                       placeholder="Enter 10-digit mobile number"
                       maxLength={15}
                       style={{ backgroundColor: '#FFFFFF' }}
@@ -971,6 +990,7 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
                   value={editEmail}
                   onChange={(e) => {
                     if (isEmailUnlocked) {
+                      hasEditedRef.current = true;
                       setEditEmail(e.target.value);
                     }
                   }}
@@ -986,30 +1006,51 @@ export const EditProfilePage: React.FC<EditProfilePageProps> = ({
                 <button
                   type="button"
                   id="edit-profile-email-redirect-btn"
-                  onClick={() => {
+                  disabled={isSaving}
+                  onClick={async () => {
                     soundFx.playClick();
                     if (!isEmailUnlocked) {
                       setEmailVerifyError(null);
                       setEmailVerifyPassword('');
                       setIsEmailAuthPromptOpen(true);
                     } else {
-                      const cleanNewEmail = editEmail.trim();
+                      const cleanNewEmail = editEmail.trim().toLowerCase();
                       if (!cleanNewEmail || !cleanNewEmail.includes('@')) {
                         setEditError('Please enter a valid email address.');
                         soundFx.playWrong();
                         return;
                       }
+                      const latestSnap = userProfileRef.current || userProfile;
                       const updated: UserProfile = {
-                        ...userProfile,
-                        id: displayRegistrationId,
+                        ...latestSnap,
+                        id: displayRegistrationId || latestSnap.id,
+                        customUserId: displayRegistrationId || latestSnap.customUserId || latestSnap.id,
                         email: cleanNewEmail,
-                        isRegistered: true
+                        isRegistered: true,
+                        updatedAt: new Date().toISOString()
                       };
-                      onUpdateProfile(updated);
-                      setIsEmailUnlocked(false);
-                      setEditSuccessMsg('Email address updated and synced with Admin Panel!');
-                      setTimeout(() => setEditSuccessMsg(null), 3500);
-                      soundFx.playSuccess();
+                      setIsSaving(true);
+                      setEditError(null);
+                      try {
+                        await syncUserProfile(updated, {
+                          throwOnError: true,
+                          previousEmail: latestSnap.email
+                        });
+                        onUpdateProfile(updated, {
+                          skipCloudProfileSync: true,
+                          previousEmail: latestSnap.email
+                        });
+                        setEditEmail(cleanNewEmail);
+                        setIsEmailUnlocked(false);
+                        setEditSuccessMsg('Email address updated and synced with Admin Panel!');
+                        setTimeout(() => setEditSuccessMsg(null), 3500);
+                        soundFx.playSuccess();
+                      } catch (err: any) {
+                        setEditError(err?.message || 'Unable to update email address in database. Please try again.');
+                        soundFx.playWrong();
+                      } finally {
+                        setIsSaving(false);
+                      }
                     }
                   }}
                   style={{ background: IMAGE_1_GRADIENT }}
