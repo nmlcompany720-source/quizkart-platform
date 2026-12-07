@@ -61,13 +61,56 @@ export interface EmailSubscriptionPreferences {
   subscribedAt?: string;
 }
 
+export type ReferralProgramType = 'deposit_share' | 'fixed_bonus';
+
+export type ReferralProgramStatus = 'disabled_pending_legal_review' | 'active';
+
+export type ReferralProgramStackingRule =
+  | 'highest_only'
+  | 'both'
+  | 'deposit_share_only'
+  | 'fixed_bonus_only';
+
+export type ReferralHistoryDisplayStatus =
+  | 'Registered'
+  | 'Pending Qualification'
+  | 'Qualified'
+  | 'Reward Pending'
+  | 'Approved'
+  | 'Paid'
+  | 'Rejected'
+  | 'credited'
+  | 'pending'
+  | 'disabled_pending_legal_review'
+  | 'ineligible';
+
+export type ReferralRewardLedgerStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'PAID'
+  | 'REJECTED'
+  | 'CANCELLED';
+
 export interface ReferralRecord {
   id: string;
   friendName: string;
   friendMobileMasked: string;
   signupDate: string;
   bonusAmount: number;
-  status: 'credited' | 'pending';
+  status: ReferralHistoryDisplayStatus;
+  programType?: ReferralProgramType;
+  rewardType?: string;
+  transactionRef?: string;
+  referralEventId?: string;
+  referredUserUid?: string;
+  eligible?: boolean;
+  ineligibleReason?: string;
+  qualifyingEventStatus?: string;
+  paymentStatus?: 'Paid' | 'Approved' | 'Pending' | 'Rejected' | 'Cancelled' | 'Disabled — Pending Legal Review';
+  rewardId?: string;
+  calculationDetails?: string;
+  rejectionReason?: string;
+  paidAt?: string;
 }
 
 export interface ReferralDetails {
@@ -78,6 +121,115 @@ export interface ReferralDetails {
   rewardPerReferral: number;
   friendBonus: number;
   history: ReferralRecord[];
+}
+
+export interface ReferralEligibilitySettings {
+  excludeSelfReferral: boolean;
+  excludeDuplicateAccounts: boolean;
+  excludeFailedCancelledRefundedDeposits: boolean;
+  excludeSuspiciousActivity: boolean;
+}
+
+export interface DepositShareProgramConfig {
+  id: 'deposit_share';
+  name: 'Deposit Share Rewards';
+  enabled: boolean;
+  status: ReferralProgramStatus;
+  percentage: number;
+  minQualifyingDeposit?: number;
+  rewardType: string;
+  deductFromReferredDeposit: false;
+  allowAutoEnable: false;
+  requireCompletedDeposit: boolean;
+  eligibility: ReferralEligibilitySettings;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface FixedReferralBonusProgramConfig {
+  id: 'fixed_bonus';
+  name: 'Fixed Referral Bonus';
+  enabled: boolean;
+  status: ReferralProgramStatus;
+  fixedAmount: number;
+  minQualifyingDeposit?: number;
+  rewardType: string;
+  idempotencyRequired: true;
+  idempotencyKeyPattern: string;
+  allowAutoEnable: false;
+  minQualifyingAction: 'signup_and_verified_deposit' | 'signup_only';
+  eligibility: ReferralEligibilitySettings;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface ReferralAdminAuditEntry {
+  id: string;
+  timestamp: string;
+  adminEmail: string;
+  program: ReferralProgramType | 'system';
+  action: string;
+  details: string;
+}
+
+export interface ReferralProgramConfig {
+  depositShare: DepositShareProgramConfig;
+  fixedBonus: FixedReferralBonusProgramConfig;
+  stackingRule?: ReferralProgramStackingRule;
+  auditLogs: ReferralAdminAuditEntry[];
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface ReferralAttributionRecord {
+  attributionId: string;
+  referralCode: string;
+  referrerUid: string;
+  referrerEmail?: string;
+  referrerName?: string;
+  referredUid: string;
+  referredEmail?: string;
+  referredName: string;
+  referredMasked: string;
+  referredMobileLast10?: string;
+  status: 'Registered' | 'Pending Qualification' | 'Qualified' | 'Reward Pending' | 'Approved' | 'Paid' | 'Rejected';
+  qualifyingEventStatus: string;
+  latestRewardId?: string;
+  depositId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReferralRewardLedgerRecord {
+  rewardId: string;
+  attributionId: string;
+  referrerUid: string;
+  referrerEmail: string;
+  referrerName: string;
+  referredUid: string;
+  referredName: string;
+  referredMasked: string;
+  referralCode: string;
+  programId: ReferralProgramType;
+  programName: string;
+  depositId?: string;
+  basisAmount: number;
+  ratePercent?: number;
+  fixedAmount?: number;
+  calculationDetails: string;
+  rewardAmount: number;
+  status: ReferralRewardLedgerStatus;
+  qualifyingEventStatus: string;
+  createdAt: string;
+  updatedAt: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  paidAt?: string;
+  paidBy?: string;
+  paymentReference?: string;
+  rejectedAt?: string;
+  rejectedBy?: string;
+  reason?: string;
 }
 
 export interface UserProfile {
@@ -96,6 +248,15 @@ export interface UserProfile {
   countryCode?: string;
   emailSubscription?: EmailSubscriptionPreferences;
   referrals?: ReferralDetails;
+  referredBy?: {
+    referrerUid: string;
+    referrerEmail?: string;
+    referrerCustomUserId?: string;
+    referrerCode: string;
+    boundAt: string;
+    attributionId?: string;
+  };
+  referralClaimWindowClosed?: boolean;
   kycStatus?: 'Verified' | 'Pending' | 'Unverified';
   kycDocType?: 'Aadhaar' | 'PAN';
   kycDocNumberMasked?: string;
@@ -228,6 +389,9 @@ export interface LeaderboardEntry {
   timestamp: string;
   submittedAt: string;
   securityBreached?: boolean;
+  isDemo?: boolean;
+  isSimulated?: boolean;
+  demoLabel?: string;
 }
 
 export interface QuizAttemptResult {
@@ -307,6 +471,7 @@ export interface PoolEconomics {
 
 export interface SecurityViolationLog {
   id: string;
+  firestoreDocId?: string;
   incidentDisplayId?: string;
   attemptId?: string;
   entryId?: string;
@@ -482,6 +647,7 @@ export interface ContestEntry {
   settledAt?: string;
   securityBreached?: boolean;
   isDemo?: boolean;
+  isSimulated?: boolean;
 }
 
 export interface ContestPoolCalculation {

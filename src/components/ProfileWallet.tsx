@@ -27,6 +27,7 @@ import { WithdrawModal } from './WithdrawModal';
 import { TransactionHistoryPage } from './TransactionHistoryPage';
 import { contestBackend } from '../backend/contestEngine';
 import { syncUserProfile } from '../firebase';
+import { ReferEarnCard } from './ReferEarnCard';
 
 const ITEMS_PER_PAGE = 3;
 const BRAND_GRADIENT = 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)';
@@ -100,6 +101,8 @@ interface ProfileWalletProps {
   onOpenWithdraw?: () => void;
   onOpenEditProfile?: () => void;
   onOpenHistory?: (tab?: 'deposits' | 'withdrawals') => void;
+  onOpenReferralHistory?: () => void;
+  onOpenProgramDetails?: () => void;
   onOpenAuthModal?: (step?: 1 | 2 | 3) => void;
   onShowNotice?: (msg: string) => void;
   onDeleteAccount?: (deletedUser: UserProfile) => void;
@@ -188,6 +191,8 @@ export const ProfileWallet: React.FC<ProfileWalletProps> = ({
   onOpenWithdraw,
   onOpenEditProfile,
   onOpenHistory,
+  onOpenReferralHistory,
+  onOpenProgramDetails,
   onOpenAuthModal,
   onShowNotice,
   onDeleteAccount
@@ -795,6 +800,20 @@ export const ProfileWallet: React.FC<ProfileWalletProps> = ({
           </button>
         </div>
       </div>
+
+      {/* ------------------------------------------------------------- */}
+      {/* CARD 2B: REFER & EARN CARD (PHASE 2 QUIZKART REFERRAL UI)     */}
+      {/* ------------------------------------------------------------- */}
+      <ReferEarnCard
+        userProfile={userProfile}
+        currentUserUid={currentUser?.uid}
+        onShowNotice={onShowNotice}
+        onReferralSynced={(referrals) => {
+          onUpdateProfile({ ...userProfile, referrals }, { skipCloudProfileSync: true });
+        }}
+        onOpenReferralHistory={onOpenReferralHistory}
+        onOpenProgramDetails={onOpenProgramDetails}
+      />
 
       {/* ------------------------------------------------------------- */}
       {/* 1. RECENT QUIZ ACTIVITY (IMAGES 1 & 2 REF)                    */}

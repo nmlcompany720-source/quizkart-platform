@@ -21,7 +21,8 @@ import { DailyPrizeItem, PoolEconomics, ActiveContest, Question, LeaderboardEntr
 import { UPCOMING_PRIZES } from '../data/quizData';
 import { soundFx } from '../utils/audio';
 import { parseTargetTimestamp, getCountdown, formatCountdown } from '../utils/timerUtils';
-import { calculateDynamicPool, calculateDynamicWinnerSlots } from '../utils/poolUtils';
+import { calculateDynamicPool, calculateDynamicWinnerSlots, calculateRealPrizePoolRupees } from '../utils/poolUtils';
+import { isDemoLeaderboardEntry } from '../utils/demoContestSimulator';
 
 // Official Website Primary Brand Gradient: #5F69EF -> #417CF4 -> #3A81F5 -> #20A5AC (Main Teal: #20A5AC, Main Blue: #4A7DF3)
 const BRAND_GRADIENT = 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)';
@@ -281,44 +282,6 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
     return () => clearInterval(timer);
   }, []);
 
-  const isRealSubmission = (e?: LeaderboardEntry | null) => {
-    if (!e) return false;
-    // Exclude demo placeholder rows
-    if (e.userName === 'User 1' || e.userName === 'User 2') return false;
-    if (e.id && e.id.startsWith('lb-')) return false;
-    if (e.ownerUid && (e.ownerUid.startsWith('demo-') || e.ownerUid.startsWith('seed-'))) return false;
-
-    // Explicit real submission indicators
-    if (e.id && (e.id.startsWith('ENTRY-') || e.id.startsWith('user-') || e.id.startsWith('sub-') || e.id.startsWith('att-') || e.id.startsWith('real-'))) return true;
-    if (e.entryId && (e.entryId.startsWith('ENTRY-') || e.entryId.startsWith('user-') || e.entryId.startsWith('sub-') || e.entryId.startsWith('att-'))) return true;
-    if (e.score !== undefined && e.score !== null && !isNaN(Number(e.score))) return true;
-    return Boolean(e.submittedAt && !e.id?.startsWith('lb-'));
-  };
-
-  const realLeaderboardEntries = useMemo(() => {
-    return (leaderboard || [])
-      .filter(e => isRealSubmission(e) && e.rank != null && e.rank >= 1 && e.rank <= 5)
-      .sort((a, b) => (a.rank || 0) - (b.rank || 0));
-  }, [leaderboard]);
-
-  const currentUserHeroEntry = useMemo(() => {
-    if (!currentUserUid) return null;
-    return (leaderboard || []).find(e => 
-      e && 
-      isRealSubmission(e) && 
-      e.rank != null && 
-      e.rank > 0 &&
-      Boolean(e.ownerUid && e.ownerUid === currentUserUid)
-    ) || null;
-  }, [leaderboard, currentUserUid]);
-
-  const shouldShowCurrentRankCard = Boolean(
-    currentUserHeroEntry &&
-    currentUserHeroEntry.rank != null &&
-    currentUserHeroEntry.rank >= 6
-  );
-
-
   // Detect whether a valid real admin tournament exists and is actively running
   const realTournament = useMemo(() => {
     let deletedList: string[] = [];
@@ -386,6 +349,67 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
 
   const effectiveContest = realTournament;
   const hasRealActiveContest = Boolean(effectiveContest);
+
+  const isRealSubmission = (e?: LeaderboardEntry | null) => {
+    if (!e || isDemoLeaderboardEntry(e)) return false;
+    if (effectiveContest?.id && e.contestId && e.contestId !== effectiveContest.id) return false;
+
+    // Explicit real submission indicators
+    if (e.id && (e.id.startsWith('ENTRY-') || e.id.startsWith('user-') || e.id.startsWith('sub-') || e.id.startsWith('att-') || e.id.startsWith('real-'))) return true;
+    if (e.entryId && (e.entryId.startsWith('ENTRY-') || e.entryId.startsWith('user-') || e.entryId.startsWith('sub-') || e.entryId.startsWith('att-'))) return true;
+    if (e.score !== undefined && e.score !== null && !isNaN(Number(e.score))) return true;
+    return Boolean(e.submittedAt && !e.id?.startsWith('lb-'));
+  };
+
+  const realLeaderboardEntries = useMemo(() => {
+    const seen = new Set<string>();
+    const valid: LeaderboardEntry[] = [];
+    (leaderboard || []).forEach((e) => {
+      if (!isRealSubmission(e)) return;
+      const key = String(e.entryId || e.id);
+      if (seen.has(key)) return;
+      seen.add(key);
+      valid.push(e);
+    });
+    valid.sort((a, b) => {
+      const scoreDiff = (Number(b.score) || 0) - (Number(a.score) || 0);
+      if (Math.abs(scoreDiff) > 0.0001) return scoreDiff;
+      const timeDiff = (Number(a.timeTakenSeconds) || 0) - (Number(b.timeTakenSeconds) || 0);
+      if (timeDiff !== 0) return timeDiff;
+      return (a.rank || 999999) - (b.rank || 999999);
+    });
+    return valid
+      .map((entry, idx) => ({ ...entry, rank: idx + 1 }))
+      .slice(0, 5);
+  }, [leaderboard, effectiveContest?.id]);
+
+  const currentUserHeroEntry = useMemo(() => {
+    if (!currentUserUid) return null;
+    const seen = new Set<string>();
+    const sorted = (leaderboard || [])
+      .filter((e) => {
+        if (!e || !isRealSubmission(e)) return false;
+        const key = String(e.entryId || e.id);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => {
+        const scoreDiff = (Number(b.score) || 0) - (Number(a.score) || 0);
+        if (Math.abs(scoreDiff) > 0.0001) return scoreDiff;
+        const timeDiff = (Number(a.timeTakenSeconds) || 0) - (Number(b.timeTakenSeconds) || 0);
+        if (timeDiff !== 0) return timeDiff;
+        return (a.rank || 999999) - (b.rank || 999999);
+      })
+      .map((entry, idx) => ({ ...entry, rank: idx + 1 }));
+    return sorted.find(e => Boolean(e.ownerUid && e.ownerUid === currentUserUid)) || null;
+  }, [leaderboard, currentUserUid, effectiveContest?.id]);
+
+  const shouldShowCurrentRankCard = Boolean(
+    currentUserHeroEntry &&
+    currentUserHeroEntry.rank != null &&
+    currentUserHeroEntry.rank >= 6
+  );
 
   // Compute countdown target timestamp & prefix status early for pool state
   const isUpcoming = useMemo(() => {
@@ -721,8 +745,11 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                     </p>
                   ) : null}
                   {(() => {
+                    const feeRupees = effectiveContest ? (effectiveContest.entryFee || poolData.entryFee || 0) : 0;
                     const configuredPrize = effectiveContest?.type === 'cash'
-                      ? (effectiveContest.cashConfig?.prizePool || 0)
+                      ? (effectiveContest.prizePoolPaise !== undefined
+                          ? Math.round((effectiveContest.prizePoolPaise / 100) * 100) / 100
+                          : calculateRealPrizePoolRupees(liveRealJoins, feeRupees))
                       : (effectiveContest?.type === 'product' ? (effectiveContest.productConfig?.retailValue || 0) : 0);
                     if (configuredPrize <= 0) return null;
                     return (
@@ -756,6 +783,18 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                     {liveDisplayParticipants} / {liveDisplayMaxCap}
                   </span>
                 </div>
+                {isCashTournament && (
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-600 font-medium">Live Prize Pool</span>
+                    <span className="font-extrabold text-emerald-600 tabular-nums">
+                      ₹{(
+                        effectiveContest?.prizePoolPaise !== undefined
+                          ? Math.round((effectiveContest.prizePoolPaise / 100) * 100) / 100
+                          : calculateRealPrizePoolRupees(liveRealJoins, currentEntryFee)
+                      ).toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                )}
 
                 {/* Delivery Partner Text: Display ONLY for Product Tournaments, hide for Money/Cash Tournaments */}
                 {!isCashTournament && (
@@ -1026,21 +1065,11 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-[11px] bg-white" style={{ backgroundColor: '#FFFFFF' }}>
                   {realLeaderboardEntries.length === 0 ? (
-                    // Demo state: exactly two demo rows
-                    <>
-                      <tr className="hover:bg-slate-50/50 bg-white" style={{ backgroundColor: '#FFFFFF' }}>
-                        <td className="py-2.5 px-2.5 text-slate-400 font-bold">1</td>
-                        <td className="py-2.5 px-2 text-slate-800 font-medium">User 1</td>
-                        <td className="py-2.5 px-2 text-center text-slate-400 font-mono font-bold">—</td>
-                        <td className="py-2.5 px-2 text-center text-slate-400 font-mono font-medium">—</td>
-                      </tr>
-                      <tr className="hover:bg-slate-50/50 bg-white" style={{ backgroundColor: '#FFFFFF' }}>
-                        <td className="py-2.5 px-2.5 text-slate-400 font-bold">2</td>
-                        <td className="py-2.5 px-2 text-slate-800 font-medium">User 2</td>
-                        <td className="py-2.5 px-2 text-center text-slate-400 font-mono font-bold">—</td>
-                        <td className="py-2.5 px-2 text-center text-slate-400 font-mono font-medium">—</td>
-                      </tr>
-                    </>
+                    <tr className="bg-white" style={{ backgroundColor: '#FFFFFF' }}>
+                      <td colSpan={4} className="py-6 px-3 text-center text-slate-400 font-medium text-[11px]">
+                        No submissions yet. Play now to join live standings!
+                      </td>
+                    </tr>
                   ) : (
                     realLeaderboardEntries.map((entry) => {
                       const isUser = Boolean(

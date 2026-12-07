@@ -130,7 +130,8 @@ import {
   subscribeToUserPresenceFromFirestore,
   assignSequentialUserIdViaTransaction,
   syncUserCounterMinimum,
-  deleteDepositFromFirestore, 
+  deleteDepositFromFirestore,
+  deleteDepositsFromFirestore,
   saveDepositQrToFirestore,
   saveQuizTimerToFirestore,
   updateWithdrawalStatusInFirestore,
@@ -156,7 +157,8 @@ import {
   isQuotaOrTransientError,
   fetchSecurityBreachedAttemptsFromFirestore,
   subscribeToSecurityIncidentsFromFirestore,
-  updateSecurityIncidentReviewInFirestore
+  updateSecurityIncidentReviewInFirestore,
+  deleteSecurityIncidentsFromFirestore
 } from '../firebase';
 import { contestBackend, mapEntriesToLeaderboard } from '../backend/contestEngine';
 import { 
@@ -175,6 +177,7 @@ import {
 } from '../utils/depositUtils';
 import { getActiveDepositQr, setActiveDepositQr, QR_ADMIN_SECURITY_PASSWORD } from '../utils/qrConfig';
 import { WithdrawalApprovalsTab } from './WithdrawalApprovalsTab';
+import { ReferralManagementTab } from './ReferralManagementTab';
 
 const DEMO_SECURITY_SEED_SIGNATURES = new Set([
   'SEC-8912|Vikram Mehta',
@@ -495,8 +498,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   registeredUsers: propRegisteredUsers,
   onUpdateRegisteredUsers
 }) => {
-  // Admin Tabs (Contest Manager, Registered Users, Question Builder, Banner/Timer, Deposits, Deposit QR, Withdrawals, Payouts, Security, Support)
-  const [activeTab, setActiveTab] = useState<'contests' | 'users' | 'questions' | 'prize_timer' | 'deposits' | 'deposit_qr' | 'withdrawals' | 'payouts' | 'security' | 'support'>('contests');
+  // Admin Tabs (Contest Manager, Registered Users, Question Builder, Banner/Timer, Deposits, Deposit QR, Withdrawals, Payouts, Security, Support, Referrals)
+  const [activeTab, setActiveTab] = useState<'contests' | 'users' | 'questions' | 'prize_timer' | 'deposits' | 'deposit_qr' | 'withdrawals' | 'payouts' | 'security' | 'support' | 'referrals'>('contests');
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'info' } | null>(null);
   const [userSearchQuery, setUserSearchQuery] = useState<string>('');
   const [debouncedUserSearchQuery, setDebouncedUserSearchQuery] = useState<string>('');
@@ -2932,7 +2935,18 @@ RULES:
   const [debouncedDepositSearch, setDebouncedDepositSearch] = useState<string>('');
   const [depositDateFilter, setDepositDateFilter] = useState<string>('');
   const [selectedDepositIds, setSelectedDepositIds] = useState<string[]>([]);
+  const [isConfirmingBulkDepositDelete, setIsConfirmingBulkDepositDelete] = useState<boolean>(false);
+  const [isDeletingBulkDeposits, setIsDeletingBulkDeposits] = useState<boolean>(false);
   const [depositPage, setDepositPage] = useState<number>(1);
+
+  useEffect(() => {
+    setSelectedDepositIds((prev) => {
+      if (prev.length === 0) return prev;
+      const existingIds = new Set((deposits || []).map((d) => d?.id).filter(Boolean));
+      const next = prev.filter((id) => existingIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [deposits]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -3140,11 +3154,11 @@ RULES:
     handleCancelDeposit(id);
   };
 
-  const handleBulkDeleteDeposits = async () => {
-    const authCheck = verifyAdminActionAuthorization();
-    if (!authCheck.authorized) {
+  const handleBulkDeleteDeposits = () => {
+    const adminCtx = getActiveAdminAuthContext();
+    if (!isFirebaseVerifiedAdmin(adminCtx.user)) {
       soundFx.playWrong();
-      showToast(authCheck.error || `Admin authorization required (${AUTHORIZED_ADMIN_EMAIL}).`, 'info');
+      showToast(`Authorized Admin Google sign-in required (${AUTHORIZED_ADMIN_EMAIL}) to permanently delete deposit records.`, 'info');
       return;
     }
 
@@ -3152,113 +3166,104 @@ RULES:
 
     const currentList = latestDepositsRef.current || deposits || [];
     const selectedSet = new Set(selectedDepositIds);
-    const pendingTargets = currentList.filter(
+    const eligibleTargets = currentList.filter(
       (d) =>
         d &&
         selectedSet.has(d.id) &&
-        d.status === 'pending' &&
+        String(d.status || 'pending').trim().toLowerCase() !== 'pending' &&
         !processingDepositIdsRef.current.has(d.id) &&
         !processingDepositIdsRef.current.has(formatDepositId(d.id))
     );
 
-    if (pendingTargets.length === 0) {
+    if (eligibleTargets.length === 0) {
       setSelectedDepositIds([]);
-      showToast('No pending deposits eligible for bulk cancellation.', 'info');
+      soundFx.playWrong();
+      showToast('Only resolved (Approved, Rejected, or Cancelled) deposits can be deleted.', 'info');
       return;
     }
 
-    const allLockKeys = pendingTargets.flatMap((d) => [d.id, formatDepositId(d.id)]);
+    soundFx.playClick();
+    setIsConfirmingBulkDepositDelete(true);
+  };
+
+  const handleConfirmBulkDeleteDeposits = async () => {
+    if (isDeletingBulkDeposits) return;
+    const adminCtx = getActiveAdminAuthContext();
+    if (!isFirebaseVerifiedAdmin(adminCtx.user)) {
+      soundFx.playWrong();
+      setIsConfirmingBulkDepositDelete(false);
+      showToast(`Authorized Admin Google sign-in required (${AUTHORIZED_ADMIN_EMAIL}) to permanently delete deposit records.`, 'info');
+      return;
+    }
+
+    const currentList = latestDepositsRef.current || deposits || [];
+    const selectedSet = new Set(selectedDepositIds);
+    const eligibleTargets = currentList.filter(
+      (d) =>
+        d &&
+        selectedSet.has(d.id) &&
+        String(d.status || 'pending').trim().toLowerCase() !== 'pending' &&
+        !processingDepositIdsRef.current.has(d.id) &&
+        !processingDepositIdsRef.current.has(formatDepositId(d.id))
+    );
+
+    if (eligibleTargets.length === 0) {
+      setIsConfirmingBulkDepositDelete(false);
+      setSelectedDepositIds([]);
+      return;
+    }
+
+    const allLockKeys = eligibleTargets.flatMap((d) => [d.id, formatDepositId(d.id)]);
     setDepositProcessingLock(allLockKeys, true);
+    setIsDeletingBulkDeposits(true);
 
     try {
-      const adminCtx = getActiveAdminAuthContext();
-      if (adminCtx.user?.getIdToken) {
-        await adminCtx.user.getIdToken(false).catch(() => '');
-      }
-      const results = await Promise.allSettled(
-        pendingTargets.map(async (dep) => {
-          const normId = formatDepositId(dep.id);
-          const targetEmail = (dep.userEmail || dep.email || '').trim().toLowerCase();
-          const txRes = await processDepositApprovalTransaction(dep.id, 'cancelled', {
-            ownerUid: dep.ownerUid || dep.userId,
-            userEmail: targetEmail,
-            firestoreDocId: dep.firestoreDocId,
-            adminActorEmail: authCheck.actorEmail
-          });
-          return { dep, normId, targetEmail, txRes };
-        })
+      const res = await deleteDepositsFromFirestore(
+        eligibleTargets.map((d) => ({ id: d.id, firestoreDocId: d.firestoreDocId }))
       );
 
-      const nowIso = new Date().toISOString();
-      const succeededByKey = new Map<string, DepositRequest['status']>();
-      const failedNormIds: string[] = [];
-      let firstErrorDetail: string | undefined;
+      if (res.deletedIds.length > 0) {
+        const deletedIdSet = new Set(res.deletedIds);
+        const deletedNormSet = new Set(res.deletedIds.map((id) => formatDepositId(id)));
 
-      results.forEach((settled, idx) => {
-        const dep = pendingTargets[idx];
-        const normId = formatDepositId(dep.id);
-        if (settled.status === 'fulfilled' && settled.value.txRes.success) {
-          const finalStatus = (settled.value.txRes.resolvedStatus || 'cancelled') as DepositRequest['status'];
-          succeededByKey.set(dep.id, finalStatus);
-          succeededByKey.set(normId, finalStatus);
-          syncUserDepositPermanentLogs(settled.value.targetEmail, dep.id, normId, dep, {
-            status: finalStatus,
-            cancelledAt: nowIso,
-            adminActionAt: nowIso,
-            updatedAt: nowIso
-          });
-        } else {
-          failedNormIds.push(normId);
-          if (!firstErrorDetail) {
-            firstErrorDetail =
-              settled.status === 'fulfilled'
-                ? settled.value.txRes.error
-                : (settled.reason as Error)?.message;
-          }
-        }
-      });
+        res.deletedIds.forEach((id) => addDeletedDepositId(id));
 
-      if (succeededByKey.size > 0) {
-        const updatedList = (latestDepositsRef.current || []).map((d) => {
-          if (!d || !d.id) return d;
-          const resolved = succeededByKey.get(d.id) || succeededByKey.get(formatDepositId(d.id));
-          return resolved
-            ? { ...d, status: resolved, cancelledAt: nowIso, adminActionAt: nowIso, updatedAt: nowIso }
-            : d;
-        });
-        saveDeposits(updatedList);
+        const remainingList = (latestDepositsRef.current || []).filter(
+          (d) => d && !deletedIdSet.has(d.id) && !deletedNormSet.has(formatDepositId(d.id))
+        );
+        saveDeposits(remainingList);
 
         try {
-          localStorage.removeItem('quizkart_active_pending_deposit_id');
+          const activePending = localStorage.getItem('quizkart_active_pending_deposit_id');
+          if (activePending && (deletedIdSet.has(activePending) || deletedNormSet.has(formatDepositId(activePending)))) {
+            localStorage.removeItem('quizkart_active_pending_deposit_id');
+          }
         } catch {}
 
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('quizkart_deposit_status_changed', { detail: { status: 'cancelled' } }));
-        }
+        setSelectedDepositIds((prev) =>
+          prev.filter((selId) => !deletedIdSet.has(selId) && !deletedNormSet.has(formatDepositId(selId)))
+        );
       }
 
-      const succeededCount = pendingTargets.length - failedNormIds.length;
-      setSelectedDepositIds((prev) =>
-        prev.filter((selId) => !succeededByKey.has(selId) && !succeededByKey.has(formatDepositId(selId)))
-      );
+      setIsConfirmingBulkDepositDelete(false);
 
-      if (failedNormIds.length > 0 && succeededCount === 0) {
+      if (res.failed.length > 0 && res.deletedIds.length === 0) {
+        soundFx.playWrong();
+        showToast(res.error || 'Failed to delete selected deposit records from Firestore.', 'info');
+      } else if (res.failed.length > 0) {
         soundFx.playWrong();
         showToast(
-          firstErrorDetail || `Failed to cancel ${failedNormIds.length} deposit record${failedNormIds.length > 1 ? 's' : ''} in Firestore.`,
-          'info'
-        );
-      } else if (failedNormIds.length > 0) {
-        soundFx.playWrong();
-        showToast(
-          `Cancelled ${succeededCount} deposit${succeededCount > 1 ? 's' : ''}; ${failedNormIds.length} failed (${failedNormIds.join(', ')})${firstErrorDetail ? `: ${firstErrorDetail}` : ''}`,
+          `Deleted ${res.deletedIds.length} deposit record${res.deletedIds.length > 1 ? 's' : ''}; ${res.failed.length} failed: ${res.error || 'Firestore error'}`,
           'info'
         );
       } else {
-        soundFx.playClick();
-        showToast(`Marked ${succeededCount} deposit record${succeededCount > 1 ? 's' : ''} as Cancelled.`);
+        soundFx.playSuccess();
+        showToast(
+          `Permanently deleted ${res.deletedIds.length} deposit record${res.deletedIds.length > 1 ? 's' : ''} from database.`
+        );
       }
     } finally {
+      setIsDeletingBulkDeposits(false);
       setDepositProcessingLock(allLockKeys, false);
     }
   };
@@ -4260,6 +4265,18 @@ RULES:
   const [reviewNoteInput, setReviewNoteInput] = useState<string>('');
   const [isSavingReviewDecision, setIsSavingReviewDecision] = useState<boolean>(false);
   const [showMaskedIpInReview, setShowMaskedIpInReview] = useState<boolean>(false);
+  const [selectedSecurityLogIds, setSelectedSecurityLogIds] = useState<string[]>([]);
+  const [isConfirmingSecurityDelete, setIsConfirmingSecurityDelete] = useState<boolean>(false);
+  const [isDeletingSecurityLogs, setIsDeletingSecurityLogs] = useState<boolean>(false);
+
+  useEffect(() => {
+    setSelectedSecurityLogIds((prev) => {
+      if (prev.length === 0) return prev;
+      const existingIds = new Set((securityLogsList || []).map((l) => l?.id).filter(Boolean));
+      const next = prev.filter((id) => existingIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [securityLogsList]);
 
   const saveSecurityLogs = (newLogs: SecurityViolationLog[]) => {
     const cleaned = filterRealSecurityLogs(newLogs);
@@ -4332,6 +4349,81 @@ RULES:
   useEffect(() => {
     setSecurityPage(1);
   }, [securityFilter, securitySearch]);
+
+  const handleRequestDeleteSecurityLogs = () => {
+    if (selectedSecurityLogIds.length === 0) return;
+    const adminCtx = getActiveAdminAuthContext();
+    if (!isFirebaseVerifiedAdmin(adminCtx.user)) {
+      soundFx.playWrong();
+      showToast(`Authorized Admin Google sign-in required (${AUTHORIZED_ADMIN_EMAIL}) to permanently delete security audit logs.`, 'info');
+      return;
+    }
+    soundFx.playClick();
+    setIsConfirmingSecurityDelete(true);
+  };
+
+  const handleConfirmDeleteSecurityLogs = async () => {
+    if (isDeletingSecurityLogs) return;
+    const adminCtx = getActiveAdminAuthContext();
+    if (!isFirebaseVerifiedAdmin(adminCtx.user)) {
+      soundFx.playWrong();
+      setIsConfirmingSecurityDelete(false);
+      showToast(`Authorized Admin Google sign-in required (${AUTHORIZED_ADMIN_EMAIL}) to permanently delete security audit logs.`, 'info');
+      return;
+    }
+
+    const selectedSet = new Set(selectedSecurityLogIds);
+    const targets = (securityLogsList || []).filter((log) => log && selectedSet.has(log.id));
+    if (targets.length === 0) {
+      setIsConfirmingSecurityDelete(false);
+      setSelectedSecurityLogIds([]);
+      return;
+    }
+
+    setIsDeletingSecurityLogs(true);
+    try {
+      const res = await deleteSecurityIncidentsFromFirestore(
+        targets.map((log) => ({
+          id: log.id,
+          attemptId: log.attemptId,
+          firestoreDocId: log.firestoreDocId,
+          incidentDisplayId: formatSecurityIncidentId(log)
+        }))
+      );
+
+      if (res.deletedIds.length > 0) {
+        const deletedSet = new Set(res.deletedIds);
+        const remaining = (securityLogsList || []).filter((log) => log && !deletedSet.has(log.id));
+        saveSecurityLogs(remaining);
+        setSelectedSecurityLogIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+        if (reviewingIncidentId && deletedSet.has(reviewingIncidentId)) {
+          setReviewingIncidentId(null);
+          setPendingReviewAction(null);
+        }
+        syncSecurityIncidentsFromFirestore(true).catch(() => {});
+      }
+
+      setIsConfirmingSecurityDelete(false);
+
+      if (res.failed.length > 0 && res.deletedIds.length === 0) {
+        soundFx.playWrong();
+        showToast(res.error || 'Failed to delete selected audit logs from Firestore.', 'info');
+      } else if (res.failed.length > 0) {
+        soundFx.playWrong();
+        showToast(
+          `Deleted ${res.deletedIds.length} audit log${res.deletedIds.length > 1 ? 's' : ''}; ${res.failed.length} failed: ${res.error || 'Firestore error'}`,
+          'info'
+        );
+      } else {
+        soundFx.playSuccess();
+        showToast(
+          `Permanently deleted ${res.deletedIds.length} audit log record${res.deletedIds.length > 1 ? 's' : ''} from database.`
+        );
+      }
+    } finally {
+      setIsDeletingSecurityLogs(false);
+    }
+  };
 
   const handleOpenIncidentReview = (log: SecurityViolationLog) => {
     soundFx.playClick();
@@ -4982,9 +5074,11 @@ RULES:
             style={activeTab === 'security' ? { background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' } : undefined}
           >
             <span>Security & Anti-Cheat Logs</span>
-            <span className="px-2 py-0.5 text-[10px] bg-yellow-400 text-slate-900 font-bold rounded-full tabular-nums">
-              {securityLogsList.length}
-            </span>
+            {securityLogsList.length > 0 && (
+              <span className="px-2 py-0.5 text-[10px] bg-yellow-400 text-slate-900 font-bold rounded-full tabular-nums">
+                {securityLogsList.length}
+              </span>
+            )}
           </button>
 
           {/* Tab: Customer Support Dashboard */}
@@ -5009,6 +5103,25 @@ RULES:
                 {supportTickets.filter(t => t.status === 'Open').length}
               </span>
             )}
+          </button>
+
+          {/* Tab: Referral Management */}
+          <button
+            id="admin-tab-referrals"
+            type="button"
+            onClick={() => {
+              soundFx.playClick();
+              setActiveTab('referrals');
+            }}
+            className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 whitespace-nowrap transition-all cursor-pointer ${
+              activeTab === 'referrals'
+                ? 'text-white shadow-md'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+            style={activeTab === 'referrals' ? { background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' } : undefined}
+          >
+            <Gift className="w-4 h-4" />
+            <span>Referral Management</span>
           </button>
         </div>
       </div>
@@ -7476,15 +7589,18 @@ RULES:
                     <button
                       type="button"
                       onClick={() => {
-                        if (selectedDepositIds.length === resolvableDeposits.length) {
-                          setSelectedDepositIds([]);
+                        const visibleIds = resolvableDeposits.map(d => d.id);
+                        const allVisibleSelected = visibleIds.every(id => selectedDepositIds.includes(id));
+                        if (allVisibleSelected) {
+                          const visibleSet = new Set(visibleIds);
+                          setSelectedDepositIds(prev => prev.filter(id => !visibleSet.has(id)));
                         } else {
-                          setSelectedDepositIds(resolvableDeposits.map(d => d.id));
+                          setSelectedDepositIds(prev => Array.from(new Set([...prev, ...visibleIds])));
                         }
                       }}
                       className="text-xs text-slate-500 hover:text-slate-800 font-semibold cursor-pointer underline decoration-dotted whitespace-nowrap shrink-0"
                     >
-                      {selectedDepositIds.length === resolvableDeposits.length ? 'Deselect All' : 'Select All Resolved'}
+                      {resolvableDeposits.length > 0 && resolvableDeposits.every(d => selectedDepositIds.includes(d.id)) ? 'Deselect All' : 'Select All Resolved'}
                     </button>
                   )}
                 </div>
@@ -7500,12 +7616,14 @@ RULES:
                           type="checkbox"
                           aria-label="Select all resolved deposits"
                           disabled={resolvableDeposits.length === 0}
-                          checked={resolvableDeposits.length > 0 && selectedDepositIds.length === resolvableDeposits.length}
+                          checked={resolvableDeposits.length > 0 && resolvableDeposits.every(d => selectedDepositIds.includes(d.id))}
                           onChange={(e) => {
+                            const visibleIds = resolvableDeposits.map(d => d.id);
                             if (e.target.checked) {
-                              setSelectedDepositIds(resolvableDeposits.map(d => d.id));
+                              setSelectedDepositIds(prev => Array.from(new Set([...prev, ...visibleIds])));
                             } else {
-                              setSelectedDepositIds([]);
+                              const visibleSet = new Set(visibleIds);
+                              setSelectedDepositIds(prev => prev.filter(id => !visibleSet.has(id)));
                             }
                           }}
                           className={`rounded border-slate-300 text-blue-600 focus:ring-blue-500 ${resolvableDeposits.length === 0 ? 'cursor-not-allowed opacity-30' : 'cursor-pointer'}`}
@@ -7712,6 +7830,55 @@ RULES:
                 </div>
               </div>
             </div>
+
+            {isConfirmingBulkDepositDelete && (
+              <div
+                className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+                onClick={() => {
+                  if (!isDeletingBulkDeposits) setIsConfirmingBulkDepositDelete(false);
+                }}
+              >
+                <div
+                  className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-5 sm:p-6 space-y-4"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center shrink-0">
+                      <Trash2 className="w-4 h-4" />
+                    </div>
+                    <div className="space-y-1">
+                      <h4 className="text-sm sm:text-base font-black text-slate-900">
+                        Permanently Delete Deposit Records?
+                      </h4>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        You are about to permanently delete{' '}
+                        <span className="font-bold text-slate-900">{selectedDepositIds.length}</span>{' '}
+                        selected deposit record{selectedDepositIds.length > 1 ? 's' : ''} from the database. Unselected and pending records will remain untouched. This action cannot be undone.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                    <button
+                      type="button"
+                      disabled={isDeletingBulkDeposits}
+                      onClick={() => setIsConfirmingBulkDepositDelete(false)}
+                      className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isDeletingBulkDeposits}
+                      onClick={handleConfirmBulkDeleteDeposits}
+                      className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
+                    >
+                      {isDeletingBulkDeposits && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>{isDeletingBulkDeposits ? 'Deleting…' : 'Delete Permanently'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -7832,91 +7999,23 @@ RULES:
         {/* TAB 4: WINNER PAYOUT LEDGER (UPI DIRECT COPY & PAID TOGGLE)*/}
         {/* ========================================================= */}
         {activeTab === 'payouts' && (
-          <div className="space-y-6">
-            <div className="bg-white rounded-3xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-6">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100">
-                <div className="space-y-1">
-                  <h3 className="text-base font-black text-slate-900">
-                    Winner Payout Ledger
-                  </h3>
-                  {selectedLedgerContest && (
-                    <p className="text-[11px] font-semibold text-slate-500">
-                      {selectedLedgerContest.title} • <span className="font-mono">{selectedLedgerContest.id}</span> • {filteredLeaderboard.length} {filteredLeaderboard.length === 1 ? 'Participant' : 'Participants'}
-                    </p>
-                  )}
-                </div>
-
-                {contests.length > 0 && (
-                  <div className="flex items-center gap-2">
-                    <label htmlFor="admin-ledger-contest-select" className="text-[11px] font-bold text-slate-600 whitespace-nowrap">
-                      Contest:
-                    </label>
-                    <select
-                      id="admin-ledger-contest-select"
-                      value={selectedLedgerContest?.id || ''}
-                      onChange={(e) => setSelectedLedgerContestId(e.target.value)}
-                      className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-800 bg-white focus:outline-none focus:ring-2 focus:ring-[#3A81F5]/20 shadow-2xs"
-                    >
-                      {contests.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.title} ({c.status.toUpperCase()}) • {c.id}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
+          <div className="space-y-6 w-full max-w-full min-w-0 box-border">
+            <div className="bg-white rounded-3xl border border-slate-200 p-4 sm:p-8 shadow-sm space-y-6 w-full max-w-full min-w-0 box-border overflow-hidden">
+              <div className="pb-3 sm:pb-4 border-b border-slate-100 w-full max-w-full min-w-0">
+                <h3 className="text-base font-black text-slate-900 truncate">
+                  Winner Payout Ledger
+                </h3>
               </div>
 
               {ledgerSyncError && (
-                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700 break-words">
                   {ledgerSyncError}
                 </div>
               )}
 
-              {/* Authoritative Winner & Settlement Summary */}
-              {selectedLedgerContest && filteredLeaderboard.length > 0 && (() => {
-                const topWinner = filteredLeaderboard.find(item => item.rank === 1) || filteredLeaderboard[0];
-                const winnerUserRecord = registeredUsersList.find(u =>
-                  topWinner.ownerUid && (u.uid === topWinner.ownerUid || u.id === topWinner.ownerUid || u.customUserId === topWinner.ownerUid)
-                );
-                const winnerDisplayUid = winnerUserRecord?.customUserId || topWinner.ownerUid || topWinner.entryId || '—';
-                const winnerPrize = topWinner.settlementStatus === 'settled' && topWinner.settledPrizeRupees !== undefined
-                  ? topWinner.settledPrizeRupees
-                  : (topWinner.rewardAmount ?? 0);
-                const isSettled = topWinner.settlementStatus === 'settled' || selectedLedgerContest.status === 'completed';
-
-                return (
-                  <div className="p-4 rounded-2xl bg-slate-50/80 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="space-y-0.5 min-w-0">
-                      <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                        Confirmed Rank #1 Winner
-                      </p>
-                      <p className="text-sm font-black text-slate-900 truncate">
-                        {topWinner.userName} <span className="text-[11px] font-mono font-semibold text-slate-500">({winnerDisplayUid})</span>
-                      </p>
-                      <p className="text-[11px] font-semibold text-slate-600">
-                        Score: <strong className="text-[#3A81F5]">{topWinner.score}/{topWinner.totalQuestions || 10}</strong> • Time: <strong className="font-mono">{topWinner.formattedTime || `${Math.round(topWinner.timeTakenSeconds || 0)}s`}</strong>
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2.5 shrink-0">
-                      <span className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-extrabold tabular-nums">
-                        Prize: ₹{winnerPrize.toLocaleString('en-IN')}
-                      </span>
-                      <span className={`px-2.5 py-1.5 rounded-xl text-[10px] font-extrabold uppercase tracking-wider border ${
-                        isSettled
-                          ? 'bg-emerald-100/70 text-emerald-800 border-emerald-200'
-                          : 'bg-amber-50 text-amber-800 border-amber-200'
-                      }`}>
-                        {isSettled ? 'Settled' : 'Projected'}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })()}
-
               {/* Filter & Search Bar */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 w-full max-w-full min-w-0">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
                   {[
                     { key: 'all', label: 'All Ranks' },
                     { key: 'pending', label: 'Pending Payout' },
@@ -7938,41 +8037,34 @@ RULES:
                   ))}
                 </div>
 
-                <div className="relative w-full sm:w-64">
+                <div className="relative w-full sm:w-64 max-w-full min-w-0 box-border">
                   <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     value={ledgerSearch}
                     onChange={(e) => setLedgerSearch(e.target.value)}
                     placeholder="Search by name or UID"
-                    className="w-full pl-9 pr-4 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#3A81F5]/20 shadow-2xs text-slate-900"
+                    className="w-full max-w-full box-border pl-9 pr-4 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#3A81F5]/20 shadow-2xs text-slate-900"
                     style={{ backgroundColor: '#FFFFFF' }}
                   />
                 </div>
               </div>
 
               {/* Standings & Payouts Table */}
-              <div className="overflow-x-auto rounded-2xl border border-slate-200">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-700">
-                      <th className="py-3 px-4 font-bold w-16 whitespace-nowrap">Rank</th>
-                      <th className="py-3 px-4 font-bold min-w-[160px]">Contestant</th>
-                      <th className="py-3 px-4 font-bold text-center w-52 whitespace-nowrap">Score & Speed</th>
-                      <th className="py-3 px-4 font-bold text-center w-40 whitespace-nowrap">Allocated Reward</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {filteredLeaderboard.length === 0 ? (
-                      <tr>
-                        <td colSpan={4} className="py-12 px-4 text-center text-slate-400 font-medium text-xs bg-white">
-                          {isLedgerLoading
-                            ? 'Loading authoritative contest participants from Firestore...'
-                            : 'No active contest participants or test submissions found.'}
-                        </td>
+              <div className="w-full max-w-full min-w-0 box-border rounded-2xl border border-slate-200 overflow-hidden bg-white">
+                <div className="w-full overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-700">
+                        <th className="py-3 px-4 font-bold w-16 whitespace-nowrap">Rank</th>
+                        <th className="py-3 px-4 font-bold min-w-[160px]">Contestant</th>
+                        <th className="py-3 px-4 font-bold text-center w-52 whitespace-nowrap">Score & Speed</th>
+                        <th className="py-3 px-4 font-bold text-center w-40 whitespace-nowrap">Allocated Reward</th>
                       </tr>
-                    ) : (
-                      filteredLeaderboard.map((item) => {
+                    </thead>
+                    {filteredLeaderboard.length > 0 && (
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredLeaderboard.map((item) => {
                         const matchedUser = registeredUsersList.find(u =>
                           item.ownerUid && (u.uid === item.ownerUid || u.id === item.ownerUid || u.customUserId === item.ownerUid)
                         );
@@ -8033,23 +8125,35 @@ RULES:
                               </div>
                             </td>
 
-                            {/* Allocated Reward: authoritative settled/projected prize + status */}
+                            {/* Allocated Reward: authoritative settled/projected prize */}
                             <td className="py-3.5 px-4 whitespace-nowrap text-center align-middle">
                               <div className="flex items-center justify-center gap-1.5">
                                 <span className="w-20 h-7 inline-flex items-center justify-center rounded-lg text-xs font-extrabold bg-emerald-50 text-emerald-800 border border-emerald-200 shadow-2xs whitespace-nowrap tabular-nums">
                                   {`₹${authoritativePrize.toLocaleString('en-IN')}`}
                                 </span>
-                                <span className="text-[9px] font-bold uppercase text-slate-400">
-                                  {isRowSettled ? 'Settled' : 'Proj.'}
-                                </span>
+                                {isRowSettled && (
+                                  <span className="text-[9px] font-bold uppercase text-slate-400">
+                                    Settled
+                                  </span>
+                                )}
                               </div>
                             </td>
                           </tr>
                         );
-                      })
+                        })}
+                      </tbody>
                     )}
-                  </tbody>
-                </table>
+                  </table>
+                </div>
+                {filteredLeaderboard.length === 0 && (
+                  <div className="py-4 sm:py-5 px-3 text-center text-slate-400 font-medium text-[11px] leading-snug bg-white">
+                    <p className="max-w-[260px] sm:max-w-none mx-auto">
+                      {isLedgerLoading
+                        ? 'Loading authoritative contest participants from Firestore...'
+                        : 'No active contest participants or test submissions found.'}
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Economics Breakdown */}
@@ -8246,10 +8350,37 @@ RULES:
                 </div>
               </div>
 
+              {/* Bulk Delete Action Bar (Visible only when 1+ audit logs are selected) */}
+              {selectedSecurityLogIds.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-rose-50/70 border border-rose-200">
+                  <span className="text-xs font-bold text-rose-700">
+                    {selectedSecurityLogIds.length} record{selectedSecurityLogIds.length > 1 ? 's' : ''} selected
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleRequestDeleteSecurityLogs}
+                      className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Selected</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSecurityLogIds([])}
+                      className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 font-bold text-xs transition-all cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Incidents Table Container */}
               <div className="w-full overflow-x-auto rounded-xl border border-slate-200 bg-white">
-                <table className="w-full min-w-[1140px] table-fixed text-left text-xs border-collapse">
+                <table className="w-full min-w-[1188px] table-fixed text-left text-xs border-collapse">
                   <colgroup>
+                    <col style={{ width: '48px' }} />
                     <col style={{ width: '135px' }} />
                     <col style={{ width: '165px' }} />
                     <col style={{ width: '280px' }} />
@@ -8260,6 +8391,30 @@ RULES:
                   </colgroup>
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-slate-700">
+                      <th className="py-3 px-3 text-center align-middle">
+                        <input
+                          type="checkbox"
+                          aria-label="Select all visible audit logs"
+                          disabled={paginatedSecurityLogs.length === 0}
+                          checked={
+                            paginatedSecurityLogs.length > 0 &&
+                            paginatedSecurityLogs.every((log) => selectedSecurityLogIds.includes(log.id))
+                          }
+                          onChange={(e) => {
+                            const visibleIds = paginatedSecurityLogs.map((l) => l.id);
+                            if (e.target.checked) {
+                              setSelectedSecurityLogIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                            } else {
+                              const visibleSet = new Set(visibleIds);
+                              setSelectedSecurityLogIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+                            }
+                          }}
+                          className={`rounded border-slate-300 text-rose-600 focus:ring-rose-500 ${
+                            paginatedSecurityLogs.length === 0 ? 'cursor-not-allowed opacity-30' : 'cursor-pointer'
+                          }`}
+                          title={paginatedSecurityLogs.length === 0 ? 'No records to select' : 'Select all visible audit logs'}
+                        />
+                      </th>
                       <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-left">Incident ID</th>
                       <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-left">Candidate</th>
                       <th className="py-3 px-4 font-bold whitespace-nowrap align-middle text-left">Violation</th>
@@ -8272,13 +8427,13 @@ RULES:
                   <tbody className="divide-y divide-slate-100">
                     {isLoadingSecurityLogs && filteredSecurityLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="py-10 text-center text-xs text-slate-500 font-medium">
+                        <td colSpan={8} className="py-10 text-center text-xs text-slate-500 font-medium">
                           Loading security incidents…
                         </td>
                       </tr>
                     ) : paginatedSecurityLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="py-10 text-center text-xs text-slate-500 font-medium">
+                        <td colSpan={8} className="py-10 text-center text-xs text-slate-500 font-medium">
                           No security incidents found.
                         </td>
                       </tr>
@@ -8288,8 +8443,24 @@ RULES:
                         const severityLabel = formatSecuritySeverityLabel(log.severity, log.status, log.securityBreached);
                         const deviceLabel = formatConciseSecurityDevice(log.deviceInfo, log.deviceModel);
                         const reviewLabel = formatSecurityReviewStatus(log.status);
+                        const isLogSelected = selectedSecurityLogIds.includes(log.id);
                         return (
-                          <tr key={log.id} className="hover:bg-slate-50/70 transition-colors">
+                          <tr key={log.id} className={`hover:bg-slate-50/70 transition-colors ${isLogSelected ? 'bg-rose-50/30' : ''}`}>
+                            <td className="py-3 px-3 text-center align-middle">
+                              <input
+                                type="checkbox"
+                                aria-label={`Select audit log ${formatSecurityIncidentId(log)}`}
+                                checked={isLogSelected}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setSelectedSecurityLogIds((prev) => (prev.includes(log.id) ? prev : [...prev, log.id]));
+                                  } else {
+                                    setSelectedSecurityLogIds((prev) => prev.filter((id) => id !== log.id));
+                                  }
+                                }}
+                                className="rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+                              />
+                            </td>
                             <td className="py-3 px-4 font-mono font-bold text-slate-700 whitespace-nowrap align-middle text-left">
                               {formatSecurityIncidentId(log)}
                             </td>
@@ -8353,17 +8524,9 @@ RULES:
               </div>
 
               {/* Pagination Controls (10 incidents per page inside QuizKart blue-to-teal gradient box) */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-100">
-                <p className="text-xs text-slate-500 font-medium tabular-nums">
-                  {filteredSecurityLogs.length === 0
-                    ? 'Showing 0 of 0 incidents'
-                    : `Showing ${(safeSecurityPage - 1) * SECURITY_PAGE_SIZE + 1}–${Math.min(
-                        safeSecurityPage * SECURITY_PAGE_SIZE,
-                        filteredSecurityLogs.length
-                      )} of ${filteredSecurityLogs.length} incident${filteredSecurityLogs.length === 1 ? '' : 's'}`}
-                </p>
+              <div className="flex items-center justify-end pt-3 border-t border-slate-100">
                 <div
-                  className="inline-flex items-center rounded-xl text-white font-bold text-xs shadow-md overflow-hidden select-none self-end sm:self-auto"
+                  className="inline-flex items-center rounded-xl text-white font-bold text-xs shadow-md overflow-hidden select-none"
                   style={{ background: 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)' }}
                 >
                   <button
@@ -8614,6 +8777,56 @@ RULES:
                       )}
                     </div>
                   )}
+                </div>
+              </div>
+            )}
+
+            {/* Permanent Delete Confirmation Modal for Security Audit Logs */}
+            {isConfirmingSecurityDelete && (
+              <div
+                className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+                onClick={() => {
+                  if (!isDeletingSecurityLogs) setIsConfirmingSecurityDelete(false);
+                }}
+              >
+                <div
+                  className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-5 sm:p-6 space-y-4"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center shrink-0">
+                      <Trash2 className="w-4 h-4" />
+                    </div>
+                    <div className="space-y-1">
+                      <h4 className="text-sm sm:text-base font-black text-slate-900">
+                        Permanently Delete Audit Logs?
+                      </h4>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        You are about to permanently delete{' '}
+                        <span className="font-bold text-slate-900">{selectedSecurityLogIds.length}</span>{' '}
+                        selected audit-log record{selectedSecurityLogIds.length > 1 ? 's' : ''} from the database. Unselected records will not be affected. This action cannot be undone.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                    <button
+                      type="button"
+                      disabled={isDeletingSecurityLogs}
+                      onClick={() => setIsConfirmingSecurityDelete(false)}
+                      className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isDeletingSecurityLogs}
+                      onClick={handleConfirmDeleteSecurityLogs}
+                      className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
+                    >
+                      {isDeletingSecurityLogs && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>{isDeletingSecurityLogs ? 'Deleting…' : 'Delete Permanently'}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -9221,6 +9434,16 @@ RULES:
               </div>
             </div>
           </div>
+        )}
+
+        {/* ========================================================= */}
+        {/* TAB 8: REFERRAL MANAGEMENT                               */}
+        {/* ========================================================= */}
+        {activeTab === 'referrals' && (
+          <ReferralManagementTab
+            registeredUsers={registeredUsersList}
+            onShowToast={showToast}
+          />
         )}
 
       </main>

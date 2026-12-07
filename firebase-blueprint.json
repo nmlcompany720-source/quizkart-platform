@@ -740,6 +740,67 @@
         }
       },
       "required": ["transactionId", "contestId", "entryId", "ownerUid", "type", "amountPaise"]
+    },
+    "ReferralAttribution": {
+      "title": "Referral Attribution",
+      "description": "Permanent single-referrer binding between referrer and newly registered user",
+      "type": "object",
+      "properties": {
+        "attributionId": { "type": "string", "maxLength": 128 },
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referrerEmail": { "type": "string", "maxLength": 150 },
+        "referrerName": { "type": "string", "maxLength": 120 },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referredEmail": { "type": "string", "maxLength": 150 },
+        "referredName": { "type": "string", "maxLength": 120 },
+        "referredMasked": { "type": "string", "maxLength": 100 },
+        "referredMobileLast10": { "type": "string", "maxLength": 20 },
+        "status": {
+          "type": "string",
+          "enum": ["Registered", "Pending Qualification", "Qualified", "Reward Pending", "Approved", "Paid", "Rejected"],
+          "maxLength": 40
+        },
+        "qualifyingEventStatus": { "type": "string", "maxLength": 160 },
+        "latestRewardId": { "type": "string", "maxLength": 128 },
+        "depositId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["attributionId", "referralCode", "referrerUid", "referredUid", "referredName", "status", "createdAt"]
+    },
+    "ReferralRewardLedger": {
+      "title": "Referral Reward Ledger",
+      "description": "Audited idempotent reward ledger entry with PENDING -> APPROVED -> PAID lifecycle",
+      "type": "object",
+      "properties": {
+        "rewardId": { "type": "string", "maxLength": 128 },
+        "attributionId": { "type": "string", "maxLength": 128 },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referrerEmail": { "type": "string", "maxLength": 150 },
+        "referrerName": { "type": "string", "maxLength": 120 },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referredName": { "type": "string", "maxLength": 120 },
+        "referredMasked": { "type": "string", "maxLength": 100 },
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "programId": { "type": "string", "enum": ["deposit_share", "fixed_bonus"], "maxLength": 32 },
+        "programName": { "type": "string", "maxLength": 80 },
+        "depositId": { "type": "string", "maxLength": 128 },
+        "basisAmount": { "type": "number" },
+        "calculationDetails": { "type": "string", "maxLength": 300 },
+        "rewardAmount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "PAID", "REJECTED", "CANCELLED"],
+          "maxLength": 24
+        },
+        "qualifyingEventStatus": { "type": "string", "maxLength": 160 },
+        "paymentReference": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 320 },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["rewardId", "attributionId", "referrerUid", "referredUid", "programId", "rewardAmount", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -778,6 +839,14 @@
     "/financial_ledgers/{ledgerId}": {
       "schema": { "$ref": "#/entities/FinancialLedgerRecord" },
       "description": "Financial ledger transactions and prize settlement audit trail"
+    },
+    "/referral_attributions/{attributionId}": {
+      "schema": { "$ref": "#/entities/ReferralAttribution" },
+      "description": "Permanent single-referrer attribution bindings"
+    },
+    "/referral_rewards/{rewardId}": {
+      "schema": { "$ref": "#/entities/ReferralRewardLedger" },
+      "description": "Audited idempotent referral reward ledger records"
     },
     "/leaderboard/{entryId}": {
       "schema": { "$ref": "#/entities/LeaderboardEntry" },

@@ -9,7 +9,8 @@ import {
   Search,
   ArrowRight,
   Sparkles,
-  Heart
+  Heart,
+  CheckCircle2
 } from 'lucide-react';
 import { soundFx } from '../utils/audio';
 import { compressImage } from '../utils/imageCompressor';
@@ -17,7 +18,7 @@ import { ALL_COUNTRY_CALLING_CODES } from '../data/countryCallingCodes';
 import { DEFAULT_REGISTERED_USERS, isDemoSeedUser } from '../data/quizData';
 import { UserProfile } from '../types';
 import { LegalPolicyPage } from './LegalPolicyPage';
-import { fetchUserProfile, getLastUserLookupError, formatAuthOrRegistrationError } from '../firebase';
+import { fetchUserProfile, getLastUserLookupError, formatAuthOrRegistrationError, validateReferralCodeViaBackend } from '../firebase';
 
 const IMAGE_1_GRADIENT = 'linear-gradient(135deg, #5F69EF 0%, #417CF4 35%, #3A81F5 65%, #20A5AC 100%)';
 
@@ -165,6 +166,7 @@ interface AuthModalProps {
     countryCode?: string;
     avatarUrl?: string;
     isExistingLogin?: boolean;
+    referralCode?: string;
   }) => Promise<void>;
   onUpdateEmailOnly?: (newEmail: string) => Promise<void> | void;
   isEmailChangeMode?: boolean;
@@ -207,10 +209,56 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [isExistingUser, setIsExistingUser] = useState<boolean>(false);
   const [matchedDatabaseUser, setMatchedDatabaseUser] = useState<UserProfile | null>(null);
   const [activeAuthMethod, setActiveAuthMethod] = useState<'email' | 'google'>('email');
+  const [referralCodeInput, setReferralCodeInput] = useState<string>('');
+  const [referralValidationStatus, setReferralValidationStatus] = useState<'idle' | 'validating' | 'valid' | 'invalid'>('idle');
+  const [referralValidationMsg, setReferralValidationMsg] = useState<string | null>(null);
+  const [validatedReferralCode, setValidatedReferralCode] = useState<string>('');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const countryDropdownRef = useRef<HTMLDivElement>(null);
   const submitInFlightRef = useRef<boolean>(false);
+
+  const runReferralCodeValidation = async (
+    rawCode: string,
+    emailOverride?: string
+  ): Promise<{ valid: boolean; code?: string; message?: string }> => {
+    const clean = String(rawCode || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '');
+
+    if (!clean) {
+      setReferralValidationStatus('idle');
+      setReferralValidationMsg(null);
+      setValidatedReferralCode('');
+      try {
+        localStorage.removeItem('quizkart_pending_referral_code');
+      } catch {}
+      return { valid: true, code: '' };
+    }
+
+    setReferralValidationStatus('validating');
+    setReferralValidationMsg(null);
+    const res = await validateReferralCodeViaBackend({
+      referralCode: clean,
+      candidateEmail: (emailOverride ?? selectedEmail).trim().toLowerCase() || undefined
+    });
+
+    if (res.valid && res.referralCode) {
+      setReferralValidationStatus('valid');
+      setReferralValidationMsg('Referral Code Applied');
+      setValidatedReferralCode(res.referralCode);
+      try {
+        localStorage.setItem('quizkart_pending_referral_code', res.referralCode);
+      } catch {}
+      return { valid: true, code: res.referralCode, message: 'Referral Code Applied' };
+    }
+
+    setReferralValidationStatus('invalid');
+    setReferralValidationMsg(res.message || 'Invalid referral code.');
+    setValidatedReferralCode('');
+    return { valid: false, message: res.message || 'Invalid referral code.' };
+  };
 
   useEffect(() => {
     if (isOpen) {
@@ -227,8 +275,47 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (prefilledCountryCode) setSelectedCountryCode(prefilledCountryCode);
       if (prefilledAvatar) setSelectedAvatar(prefilledAvatar);
       submitInFlightRef.current = false;
+
+      if (!isEmailChangeMode) {
+        let initialRef = '';
+        try {
+          if (typeof window !== 'undefined') {
+            const urlRef = new URLSearchParams(window.location.search).get('ref') || '';
+            const cleanUrlRef = urlRef.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+            const storedRef = (localStorage.getItem('quizkart_pending_referral_code') || '')
+              .trim()
+              .toUpperCase()
+              .replace(/[^A-Z0-9_-]/g, '');
+            initialRef = cleanUrlRef || storedRef;
+          }
+        } catch {}
+        setReferralCodeInput(initialRef);
+        if (initialRef) {
+          void runReferralCodeValidation(initialRef, '');
+        } else {
+          setReferralValidationStatus('idle');
+          setReferralValidationMsg(null);
+          setValidatedReferralCode('');
+        }
+      }
     }
-  }, [isOpen, initialStep, prefilledEmail, prefilledName, prefilledMobile, prefilledCountryCode, prefilledAvatar]);
+  }, [isOpen, initialStep, isEmailChangeMode, prefilledEmail, prefilledName, prefilledMobile, prefilledCountryCode, prefilledAvatar]);
+
+  // Debounced validation when user types/edits referral code or email
+  useEffect(() => {
+    if (!isOpen || isEmailChangeMode || step !== 1) return;
+    const clean = referralCodeInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (!clean) {
+      setReferralValidationStatus('idle');
+      setReferralValidationMsg(null);
+      setValidatedReferralCode('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      void runReferralCodeValidation(clean, selectedEmail);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [referralCodeInput, selectedEmail, isOpen, isEmailChangeMode, step]);
 
   // Close country dropdown on outside click
   useEffect(() => {
@@ -276,11 +363,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const detectedExistingUser = selectedEmail.trim() ? findExistingUserByEmail(selectedEmail.trim()) : null;
   const isPerformingSignIn = Boolean(detectedExistingUser) || isEmailChangeMode;
 
-  // Step 1: "Sign in with Google" Button -> Positions checkbox below Google button and shows "Coming Soon" outside below main card
+  // Step 1: "Sign in with Google" Button -> Preserves pending referral code & keeps existing notice behavior
   const handleGoogleSignInClick = () => {
     soundFx.playClick();
     setAuthError(null);
     setActiveAuthMethod('google');
+    const cleanRef = (validatedReferralCode || referralCodeInput || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '');
+    if (cleanRef) {
+      try {
+        localStorage.setItem('quizkart_pending_referral_code', cleanRef);
+      } catch {}
+    }
     setComingSoonToast(true);
     setTimeout(() => {
       setComingSoonToast(false);
@@ -364,7 +460,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setAuthError(lookupFailureMessage);
       soundFx.playWrong();
     } else {
-      // NEW USER REGISTRATION: Require Terms & Privacy checkbox before allowing user to proceed
+      // NEW USER REGISTRATION: Validate optional referral code (if entered) before advancing
+      const cleanRef = referralCodeInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      if (cleanRef) {
+        setIsSubmitting(true);
+        const refCheck = await runReferralCodeValidation(cleanRef, trimmedEmail);
+        setIsSubmitting(false);
+        if (!refCheck.valid) {
+          setAuthError(refCheck.message || 'Invalid referral code.');
+          soundFx.playWrong();
+          return;
+        }
+      }
+
+      // Require Terms & Privacy checkbox before allowing user to proceed
       if (!agreedToTerms) {
         setAuthError('Please agree to the Privacy Policy and Terms & Conditions to continue registration.');
         soundFx.playWrong();
@@ -517,7 +626,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           mobile: cleanMobile,
           countryCode: selectedCountryCode,
           avatarUrl: selectedAvatar,
-          isExistingLogin: false
+          isExistingLogin: false,
+          referralCode: (validatedReferralCode || referralCodeInput || '').trim().toUpperCase() || undefined
         });
         soundFx.playSuccess();
         setIsSubmitting(false);
@@ -643,7 +753,65 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </button>
                 </form>
 
-                {/* Dynamic Policy Checkbox directly under Email Input field when using Email for Registration */}
+                {/* Optional Referral Code Field: Below Email Address Input and Above Privacy Policy & Terms & Conditions */}
+                {!isEmailChangeMode && !isPerformingSignIn && (
+                  <div className="pt-1 space-y-1.5">
+                    <label
+                      htmlFor="auth-referral-code-input"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Referral Code (Optional)
+                    </label>
+                    <input
+                      id="auth-referral-code-input"
+                      type="text"
+                      value={referralCodeInput}
+                      onChange={(e) => {
+                        const sanitized = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+                        setReferralCodeInput(sanitized);
+                        if (!sanitized) {
+                          setReferralValidationStatus('idle');
+                          setReferralValidationMsg(null);
+                          setValidatedReferralCode('');
+                          try {
+                            localStorage.removeItem('quizkart_pending_referral_code');
+                          } catch {}
+                        }
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="Enter Referral Code"
+                      autoComplete="off"
+                      style={{ backgroundColor: '#FFFFFF', fontWeight: 400 }}
+                      className="pure-white-input w-full px-4 py-3 rounded-2xl border border-slate-200 bg-white text-slate-800 placeholder:text-slate-400 placeholder:font-normal text-xs sm:text-sm font-normal outline-none focus:border-blue-500 transition-all shadow-2xs font-mono"
+                    />
+                    {referralValidationStatus === 'validating' && (
+                      <div className="text-[11px] font-medium text-slate-500 flex items-center gap-1.5">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Validating referral code...</span>
+                      </div>
+                    )}
+                    {referralValidationStatus === 'valid' && (
+                      <div
+                        id="auth-referral-code-applied"
+                        className="text-[11px] font-bold text-emerald-700 flex items-center gap-1"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>Referral Code Applied</span>
+                      </div>
+                    )}
+                    {referralValidationStatus === 'invalid' && referralValidationMsg && (
+                      <div
+                        id="auth-referral-code-error"
+                        className="text-[11px] font-semibold text-rose-600 flex items-center gap-1"
+                      >
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                        <span>{referralValidationMsg}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Dynamic Policy Checkbox directly under Referral Code field when using Email for Registration */}
                 {!isPerformingSignIn && activeAuthMethod === 'email' && (
                   <div className="pt-1.5 flex items-start gap-2.5">
                     <input

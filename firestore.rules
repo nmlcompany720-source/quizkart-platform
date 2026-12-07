@@ -68,6 +68,48 @@ service cloud.firestore {
              (!('problemDescription' in data) || (data.problemDescription is string && data.problemDescription.size() <= 5000));
     }
 
+    function isValidReferralAttribution(data) {
+      return data.attributionId is string && data.attributionId.size() > 0 && data.attributionId.size() <= 128 &&
+             data.referralCode is string && data.referralCode.size() >= 4 && data.referralCode.size() <= 32 &&
+             data.referrerUid is string && data.referrerUid.size() > 0 && data.referrerUid.size() <= 128 &&
+             data.referredUid is string && data.referredUid.size() > 0 && data.referredUid.size() <= 128 &&
+             data.referredName is string && data.referredName.size() <= 120 &&
+             data.status is string && (
+               data.status == 'Registered' ||
+               data.status == 'Pending Qualification' ||
+               data.status == 'Qualified' ||
+               data.status == 'Reward Pending' ||
+               data.status == 'Approved' ||
+               data.status == 'Paid' ||
+               data.status == 'Rejected'
+             ) &&
+             (!('referredMasked' in data) || (data.referredMasked is string && data.referredMasked.size() <= 100)) &&
+             (!('qualifyingEventStatus' in data) || (data.qualifyingEventStatus is string && data.qualifyingEventStatus.size() <= 160)) &&
+             (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+             (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
+    function isValidReferralReward(data) {
+      return data.rewardId is string && data.rewardId.size() > 0 && data.rewardId.size() <= 128 &&
+             data.attributionId is string && data.attributionId.size() > 0 && data.attributionId.size() <= 128 &&
+             data.referrerUid is string && data.referrerUid.size() > 0 && data.referrerUid.size() <= 128 &&
+             data.referredUid is string && data.referredUid.size() > 0 && data.referredUid.size() <= 128 &&
+             data.programId is string && (data.programId == 'deposit_share' || data.programId == 'fixed_bonus') &&
+             data.rewardAmount is number && data.rewardAmount >= 0 && data.rewardAmount <= 100000 &&
+             data.status is string && (
+               data.status == 'PENDING' ||
+               data.status == 'APPROVED' ||
+               data.status == 'PAID' ||
+               data.status == 'REJECTED' ||
+               data.status == 'CANCELLED'
+             ) &&
+             (!('calculationDetails' in data) || (data.calculationDetails is string && data.calculationDetails.size() <= 300)) &&
+             (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() <= 128)) &&
+             (!('reason' in data) || (data.reason is string && data.reason.size() <= 320)) &&
+             (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 50)) &&
+             (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 50));
+    }
+
     // Connection test document
     match /test/connection {
       allow read: if true;
@@ -389,6 +431,42 @@ service cloud.firestore {
         resource.data.userId == request.auth.uid ||
         (resource.data.userEmail is string && resource.data.userEmail == request.auth.token.email)
       )) || (!isSignedIn() && isValidId(ticketId));
+    }
+
+    // Referral Attributions: /referral_attributions/{attributionId}
+    // Protected: Non-admin signed-in users cannot create, alter, or delete attributions; reads restricted to owner/admin.
+    match /referral_attributions/{attributionId} {
+      allow list: if isAdmin() || (isSignedIn() && (
+        resource.data.referrerUid == request.auth.uid ||
+        resource.data.referredUid == request.auth.uid ||
+        (resource.data.referrerEmail is string && resource.data.referrerEmail == request.auth.token.email)
+      )) || !isSignedIn();
+      allow get: if isAdmin() || (isSignedIn() && (
+        resource == null ||
+        resource.data.referrerUid == request.auth.uid ||
+        resource.data.referredUid == request.auth.uid ||
+        (resource.data.referrerEmail is string && resource.data.referrerEmail == request.auth.token.email)
+      )) || (!isSignedIn() && isValidId(attributionId));
+      allow create: if isValidId(attributionId) && isValidReferralAttribution(incoming()) && (isAdmin() || !isSignedIn());
+      allow update: if isValidId(attributionId) && isValidReferralAttribution(incoming()) && incoming().referrerUid == existing().referrerUid && incoming().referredUid == existing().referredUid && (isAdmin() || !isSignedIn());
+      allow delete: if false;
+    }
+
+    // Referral Reward Ledger: /referral_rewards/{rewardId}
+    // Protected: Non-admin signed-in users cannot create, modify status/amount, or delete rewards; PAID status is terminal.
+    match /referral_rewards/{rewardId} {
+      allow list: if isAdmin() || (isSignedIn() && (
+        resource.data.referrerUid == request.auth.uid ||
+        (resource.data.referrerEmail is string && resource.data.referrerEmail == request.auth.token.email)
+      )) || !isSignedIn();
+      allow get: if isAdmin() || (isSignedIn() && (
+        resource == null ||
+        resource.data.referrerUid == request.auth.uid ||
+        (resource.data.referrerEmail is string && resource.data.referrerEmail == request.auth.token.email)
+      )) || (!isSignedIn() && isValidId(rewardId));
+      allow create: if isValidId(rewardId) && isValidReferralReward(incoming()) && (isAdmin() || !isSignedIn());
+      allow update: if isValidId(rewardId) && isValidReferralReward(incoming()) && existing().status != 'PAID' && incoming().createdAt == existing().createdAt && (isAdmin() || !isSignedIn());
+      allow delete: if false;
     }
   }
 }

@@ -1,4 +1,5 @@
 import { ContestEntry, ContestPoolCalculation, FinancialLedgerRecord, LeaderboardEntry, Question, ActiveContest, UserProfile, WithdrawalRequest, QuizAttemptResult } from '../types';
+import { isDemoContestEntry } from '../utils/demoContestSimulator';
 export type { ContestEntry, ContestPoolCalculation, FinancialLedgerRecord, LeaderboardEntry };
 
 /**
@@ -188,8 +189,10 @@ export function rankActiveEntries(
   entries: ContestEntry[],
   poolCalc: ContestPoolCalculation
 ): ContestEntry[] {
-  // 1. Filter only valid active entries (exclude replaced, invalid, inactive)
-  const validActiveEntries = entries.filter(e => e && e.isActive && e.isValid && e.status === 'active');
+  // 1. Filter only valid, payment-verified, non-demo active entries (exclude replaced, invalid, inactive, demo)
+  const validActiveEntries = entries.filter(
+    e => e && e.isActive && e.isValid && e.status === 'active' && e.paymentVerified !== false && !isDemoContestEntry(e)
+  );
   const confirmedPaidEntries = validActiveEntries.length;
 
   // 2. Separate into submitted vs unsubmitted
@@ -227,7 +230,7 @@ export function rankActiveEntries(
     const boundedRank = Math.min(rank, confirmedPaidEntries);
 
     let projectedPrizePaise = 0;
-    if (boundedRank <= poolCalc.winnerSlots) {
+    if (!entry.securityBreached && boundedRank <= poolCalc.winnerSlots) {
       projectedPrizePaise = poolCalc.slotPayoutsPaise[boundedRank] || 0;
     }
 
@@ -381,13 +384,20 @@ export function mapEntriesToLeaderboard(
   productItemTitle: string = 'Noise Smartwatch',
   productRetailValue: number = 2999
 ): LeaderboardEntry[] {
-  // Only active, valid, and submitted entries participate in leaderboard and rankings
-  const activeEntries = entries.filter(e => e.isActive && e.isValid && e.status === 'active' && e.isSubmitted);
+  // Only genuine, active, valid, payment-verified, submitted entries participate in leaderboard and rankings
+  const activeEntries = entries.filter(
+    e => e && e.isActive && e.isValid && e.status === 'active' && e.isSubmitted && e.paymentVerified !== false && !isDemoContestEntry(e)
+  );
 
   const sorted = [...activeEntries].sort((a, b) => {
+    const scoreDiff = (Number(b.score) || 0) - (Number(a.score) || 0);
+    if (Math.abs(scoreDiff) > 0.0001) return scoreDiff;
+    const timeDiff = (Number(a.timeTakenSeconds) || 0) - (Number(b.timeTakenSeconds) || 0);
+    if (timeDiff !== 0) return timeDiff;
+    const submitA = a.submittedTimestampMs || new Date(a.submittedAt || 0).getTime() || 0;
+    const submitB = b.submittedTimestampMs || new Date(b.submittedAt || 0).getTime() || 0;
+    if (submitA !== submitB) return submitA - submitB;
     if (a.rank && b.rank) return a.rank - b.rank;
-    if (a.rank && !b.rank) return -1;
-    if (!a.rank && b.rank) return 1;
     return a.entrySequenceNumber - b.entrySequenceNumber;
   });
 
@@ -556,15 +566,9 @@ class QuizKartContestBackendService {
     rankedActiveEntries: ContestEntry[];
   } {
     const contestList = this.entriesStore.get(contestId) || [];
-    const hasRealEntries = contestList.some(e => 
-      e.isActive && e.isValid && e.status === 'active' && 
-      !e.ownerUid.startsWith('demo-') && !e.ownerUid.startsWith('seed-')
+    const activeEntriesOnly = contestList.filter(e =>
+      Boolean(e && e.isActive && e.isValid && e.status === 'active' && e.paymentVerified !== false && !isDemoContestEntry(e))
     );
-    const activeEntriesOnly = contestList.filter(e => {
-      if (!e.isActive || !e.isValid || e.status !== 'active') return false;
-      if (hasRealEntries && (e.ownerUid.startsWith('demo-') || e.ownerUid.startsWith('seed-'))) return false;
-      return true;
-    });
 
     const entryFeePaise = activeEntriesOnly[0]?.entryFeePaise || rupeesToPaise(entryFeeRupees);
     const poolCalculation = calculateContestPool(activeEntriesOnly.length, entryFeePaise);
@@ -615,22 +619,18 @@ class QuizKartContestBackendService {
 
   public getActiveEntries(contestId: string): ContestEntry[] {
     const list = this.entriesStore.get(contestId) || [];
-    const hasRealEntries = list.some(e => 
-      e.isActive && e.isValid && e.status === 'active' && 
-      !e.ownerUid.startsWith('demo-') && !e.ownerUid.startsWith('seed-')
-    );
 
     // Deduplicate by composite key (entryId + ownerUid) so concurrent cross-device joins never collide
     const seen = new Set<string>();
     const active: ContestEntry[] = [];
     list.forEach(e => {
       if (!e || !e.entryId) return;
+      if (isDemoContestEntry(e)) return;
       const dedupeKey = `${e.entryId}::${e.ownerUid || ''}`;
       if (seen.has(dedupeKey)) return;
       seen.add(dedupeKey);
-      if (hasRealEntries && (e.ownerUid.startsWith('demo-') || e.ownerUid.startsWith('seed-'))) return;
-      // Valid, confirmed, active paid entries only:
-      // Replaced, invalid, failed, pending or unpaid entries must NOT be counted in active Real Joins
+      // Valid, confirmed, active paid genuine entries only:
+      // Replaced, invalid, failed, pending, unpaid, or demo entries must NOT be counted in active Real Joins
       if (
         e.contestId === contestId &&
         e.isActive === true &&
@@ -681,6 +681,7 @@ class QuizKartContestBackendService {
 
     (cloudEntries || []).forEach(incoming => {
       if (!incoming || !incoming.entryId) return;
+      if (isDemoContestEntry(incoming)) return;
       if (incoming.contestId === contestId) {
         const key = getEntryKey(incoming);
         // Match strictly by composite key (entryId + ownerUid)
@@ -810,7 +811,7 @@ class QuizKartContestBackendService {
     if (!Array.isArray(cloudEntries) || cloudEntries.length === 0) return;
     const affectedContests = new Set<string>();
     cloudEntries.forEach(entry => {
-      if (!entry || !entry.contestId || !entry.entryId) return;
+      if (!entry || !entry.contestId || !entry.entryId || isDemoContestEntry(entry)) return;
       const contestId = entry.contestId;
       affectedContests.add(contestId);
       if (entry.settlementStatus === 'settled') {
@@ -871,16 +872,8 @@ class QuizKartContestBackendService {
     });
   }
 
-  public ensureContestInitialized(contestId: string, entryFeeRupees: number = 100): ContestEntry[] {
-    const list = this.entriesStore.get(contestId) || [];
-    if (list.length === 0) {
-      const defaultEntries = createDefaultFourContestEntries(contestId, entryFeeRupees);
-      this.entriesStore.set(contestId, defaultEntries);
-      this.entrySequenceCounter.set(contestId, 4);
-      this.rerankAndRecalculate(contestId, entryFeeRupees);
-      return defaultEntries;
-    }
-    return list;
+  public ensureContestInitialized(contestId: string, _entryFeeRupees: number = 100): ContestEntry[] {
+    return this.getActiveEntries(contestId);
   }
 
   /**
@@ -962,6 +955,17 @@ class QuizKartContestBackendService {
       paymentVerified = true,
       txId
     } = params;
+
+    if (!contestId || !ownerUid) {
+      throw new Error('INVALID_JOIN_PARAMS: contestId and ownerUid are required.');
+    }
+    const lowerUid = ownerUid.toLowerCase();
+    if (lowerUid.startsWith('demo-') || lowerUid.startsWith('seed-') || lowerUid.startsWith('sim-')) {
+      throw new Error('DEMO_JOIN_REJECTED: Demo or simulated identities cannot join live paid contests.');
+    }
+    if (!paymentVerified) {
+      throw new Error('PAYMENT_UNVERIFIED: Entry fee payment must be verified before joining.');
+    }
 
     const entryFeePaise = rupeesToPaise(entryFeeRupees);
     const nowMs = Date.now();
@@ -1053,16 +1057,10 @@ class QuizKartContestBackendService {
     };
     this.ledgerStore.set(ledgerRecord.transactionId, ledgerRecord);
 
-    // RECALCULATE CONTEST ECONOMICS & ACTIVE RANKS
-    const hasRealEntries = contestList.some(e => 
-      e.isActive && e.isValid && e.status === 'active' && 
-      !e.ownerUid.startsWith('demo-') && !e.ownerUid.startsWith('seed-')
+    // RECALCULATE CONTEST ECONOMICS & ACTIVE RANKS (Real genuine paid entries only)
+    const activeEntriesOnly = contestList.filter(e =>
+      Boolean(e && e.isActive && e.isValid && e.status === 'active' && e.paymentVerified !== false && !isDemoContestEntry(e))
     );
-    const activeEntriesOnly = contestList.filter(e => {
-      if (!e.isActive || !e.isValid || e.status !== 'active') return false;
-      if (hasRealEntries && (e.ownerUid.startsWith('demo-') || e.ownerUid.startsWith('seed-'))) return false;
-      return true;
-    });
     const confirmedPaidEntries = activeEntriesOnly.length;
     const poolCalculation = calculateContestPool(confirmedPaidEntries, entryFeePaise);
     poolCalculation.contestId = contestId;
@@ -1160,7 +1158,9 @@ class QuizKartContestBackendService {
 
     // SCORE IMMUTABILITY GUARD: Once an entry is submitted, reject duplicate mutations and return immutable score
     if (targetEntry.isSubmitted) {
-      const existingActive = contestList.filter(e => e.isActive && e.isValid && e.status === 'active');
+      const existingActive = contestList.filter(e =>
+        Boolean(e && e.isActive && e.isValid && e.status === 'active' && e.paymentVerified !== false && !isDemoContestEntry(e))
+      );
       const poolCalc = calculateContestPool(existingActive.length, targetEntry.entryFeePaise);
       poolCalc.contestId = contestId;
       const rankedActive = rankActiveEntries(existingActive, poolCalc);
@@ -1211,8 +1211,10 @@ class QuizKartContestBackendService {
 
     contestList[entryIndex] = updatedEntry;
 
-    // ATOMIC RERANKING OF ALL ACTIVE ENTRIES
-    const activeEntriesOnly = contestList.filter(e => e.isActive && e.isValid && e.status === 'active');
+    // ATOMIC RERANKING OF ALL GENUINE ACTIVE ENTRIES
+    const activeEntriesOnly = contestList.filter(e =>
+      Boolean(e && e.isActive && e.isValid && e.status === 'active' && e.paymentVerified !== false && !isDemoContestEntry(e))
+    );
     const poolCalculation = calculateContestPool(activeEntriesOnly.length, targetEntry.entryFeePaise);
     poolCalculation.contestId = contestId;
 
@@ -1274,15 +1276,9 @@ class QuizKartContestBackendService {
     }
 
     const contestList = this.entriesStore.get(contestId) || [];
-    const hasRealEntries = contestList.some(e => 
-      e.isActive && e.isValid && e.status === 'active' && 
-      !e.ownerUid.startsWith('demo-') && !e.ownerUid.startsWith('seed-')
+    const activeEntries = contestList.filter(e =>
+      Boolean(e && e.isActive && e.isValid && e.status === 'active' && e.paymentVerified !== false && !isDemoContestEntry(e))
     );
-    const activeEntries = contestList.filter(e => {
-      if (!e.isActive || !e.isValid || e.status !== 'active') return false;
-      if (hasRealEntries && (e.ownerUid.startsWith('demo-') || e.ownerUid.startsWith('seed-'))) return false;
-      return true;
-    });
 
     const entryFeePaise = activeEntries[0]?.entryFeePaise || DEFAULT_ENTRY_FEE_PAISE;
     const poolCalc = calculateContestPool(activeEntries.length, entryFeePaise);

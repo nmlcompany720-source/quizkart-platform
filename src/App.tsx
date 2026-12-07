@@ -17,6 +17,8 @@ import { AuthModal } from './components/AuthModal';
 import { LegalPolicyPage } from './components/LegalPolicyPage';
 import { SupportPage } from './components/SupportPage';
 import { SupportTicketsPage } from './components/SupportTicketsPage';
+import { ReferralHistoryPage } from './components/ReferralHistoryPage';
+import { ProgramDetailsPage } from './components/ProgramDetailsPage';
 
 import { 
   TODAY_PRIZE, 
@@ -102,7 +104,10 @@ import {
   syncUserNameAcrossContestEntriesInFirestore,
   fetchUserQuizAttemptsFromFirestore,
   saveLeaderboardEntryToFirestore,
-  allocateGlobalSequentialSecurityIncidentId
+  allocateGlobalSequentialSecurityIncidentId,
+  ensureUserReferralCodeViaBackend,
+  bindReferralRelationViaBackend,
+  closeReferralClaimWindowViaBackend
 } from './firebase';
 
 import { 
@@ -124,6 +129,7 @@ import {
 } from './utils/depositUtils';
 import { parseTargetTimestamp, getCountdown } from './utils/timerUtils';
 import { calculateDynamicPool } from './utils/poolUtils';
+import { isDemoContestEntry, isDemoLeaderboardEntry } from './utils/demoContestSimulator';
 import { sanitizeContestSynchronous } from './utils/imageCompressor';
 import { getActiveDepositQr, setActiveDepositQr } from './utils/qrConfig';
 import {
@@ -175,10 +181,10 @@ export default function App() {
 
   const [isUserAuthenticated, setIsUserAuthenticated] = useState<boolean>(() => checkIsUserAuthenticated());
 
-  const [currentTab, setCurrentTab] = useState<'home' | 'quiz_arena' | 'leaderboard' | 'transparency' | 'profile' | 'deposit' | 'history' | 'edit_profile' | 'withdrawal' | 'terms_conditions' | 'privacy_policy' | 'support' | 'support_tickets'>(() => {
+  const [currentTab, setCurrentTab] = useState<'home' | 'quiz_arena' | 'leaderboard' | 'transparency' | 'profile' | 'deposit' | 'history' | 'edit_profile' | 'withdrawal' | 'terms_conditions' | 'privacy_policy' | 'support' | 'support_tickets' | 'referral_history' | 'referral_details'>(() => {
     try {
       const saved = localStorage.getItem('quizkart_current_tab');
-      if (saved && ['home', 'leaderboard', 'transparency', 'profile', 'deposit', 'history', 'edit_profile', 'withdrawal', 'terms_conditions', 'privacy_policy', 'support', 'support_tickets'].includes(saved)) {
+      if (saved && ['home', 'leaderboard', 'transparency', 'profile', 'deposit', 'history', 'edit_profile', 'withdrawal', 'terms_conditions', 'privacy_policy', 'support', 'support_tickets', 'referral_history', 'referral_details'].includes(saved)) {
         return saved as any;
       }
     } catch {}
@@ -290,6 +296,18 @@ export default function App() {
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
       window.removeEventListener('appinstalled', handleAppInstalled);
     };
+  }, []);
+
+  // Capture ?ref=CODE invite parameter safely for server-side validation on new user signup
+  useEffect(() => {
+    try {
+      if (typeof window === 'undefined') return;
+      const params = new URLSearchParams(window.location.search);
+      const rawRef = (params.get('ref') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      if (rawRef && rawRef.length >= 4 && rawRef.length <= 32) {
+        localStorage.setItem('quizkart_pending_referral_code', rawRef);
+      }
+    } catch {}
   }, []);
 
   // Enforce redirect to Registration/Login page for non-logged-in users attempting to access internal app pages
@@ -1555,10 +1573,7 @@ export default function App() {
           const valid = parsed.filter((e): e is LeaderboardEntry => Boolean(
             e &&
             e.id != null &&
-            !e.id.startsWith('lb-') &&
-            e.userName !== 'User 1' &&
-            e.userName !== 'User 2' &&
-            e.userName !== 'USER' &&
+            !isDemoLeaderboardEntry(e) &&
             (!savedActiveContestId || !e.contestId || e.contestId === savedActiveContestId)
           ));
           if (valid.length > 0) return valid;
@@ -1623,7 +1638,8 @@ export default function App() {
       if (!isEffectActive || !cloudEntries) return;
       setIsLeaderboardLoading(false);
       setLeaderboardSyncError(null);
-      contestBackend.loadContestEntries(contestId, cloudEntries);
+      const genuineCloudEntries = cloudEntries.filter(entry => entry && !isDemoContestEntry(entry));
+      contestBackend.loadContestEntries(contestId, genuineCloudEntries);
       const activeList = contestBackend.getActiveEntries(contestId);
       const feeRupees = contestMetaRef.current.entryFee || 100;
       const poolCalc = contestBackend.getPoolCalculation(contestId, feeRupees);
@@ -1638,11 +1654,21 @@ export default function App() {
         let changed = false;
         const updated = prev.map(c => {
           if (c.id === contestId) {
+            const targetCap = c.maxParticipants || poolData.targetParticipants || 50;
+            const nextStatus = confirmedCount >= targetCap && c.status === 'active' ? ('full' as const) : c.status;
+            const cashPoolChanged = Boolean(
+              c.type === 'cash' &&
+              c.cashConfig &&
+              c.cashConfig.prizePool !== poolCalc.prizePoolRupees
+            );
             if (
               c.realJoins !== confirmedCount ||
               c.confirmedPaidEntries !== confirmedCount ||
               c.totalRevenue !== poolCalc.totalRevenueRupees ||
-              c.winnerSlots !== poolCalc.winnerSlots
+              c.prizePoolPaise !== poolCalc.prizePoolPaise ||
+              c.winnerSlots !== poolCalc.winnerSlots ||
+              c.status !== nextStatus ||
+              cashPoolChanged
             ) {
               changed = true;
               return {
@@ -1653,7 +1679,16 @@ export default function App() {
                 prizePoolPaise: poolCalc.prizePoolPaise,
                 referralPoolPaise: poolCalc.referralPoolPaise,
                 platformMarginPaise: poolCalc.platformMarginPaise,
-                winnerSlots: poolCalc.winnerSlots
+                winnerSlots: poolCalc.winnerSlots,
+                status: nextStatus,
+                ...(c.type === 'cash' && c.cashConfig
+                  ? {
+                      cashConfig: {
+                        ...c.cashConfig,
+                        prizePool: poolCalc.prizePoolRupees
+                      }
+                    }
+                  : {})
               };
             }
           }
@@ -1718,7 +1753,7 @@ export default function App() {
         if (!isEffectActive) return;
         setIsLeaderboardLoading(false);
         console.warn('Firestore leaderboard sync notice:', err?.code || err?.message);
-        setLeaderboardSyncError(null);
+        setLeaderboardSyncError('Connection interrupted while syncing live standings. Showing last synced data.');
       }
     );
     return () => {
@@ -3277,6 +3312,49 @@ export default function App() {
               localStorage.setItem('quizkart_user_profile', JSON.stringify(initialSync));
             } catch {}
             await syncUserProfile(initialSync);
+
+            // Preserve referral attribution & ensure referral code for brand-new Google Sign-In users
+            void (async () => {
+              const codeRes = await ensureUserReferralCodeViaBackend({
+                uid: user.uid,
+                email: resolvedEmail,
+                customUserId: canonicalId
+              });
+              if (codeRes?.referrals) {
+                setUserProfile((prev) => {
+                  if (!prev || (prev.uid !== user.uid && (prev.email || '').toLowerCase() !== resolvedEmail)) return prev;
+                  const next = { ...prev, referrals: codeRes.referrals };
+                  try {
+                    localStorage.setItem('quizkart_user_profile', JSON.stringify(next));
+                  } catch {}
+                  return next;
+                });
+              }
+              try {
+                const pendingRef = (localStorage.getItem('quizkart_pending_referral_code') || '')
+                  .trim()
+                  .toUpperCase()
+                  .replace(/[^A-Z0-9_-]/g, '');
+                if (pendingRef) {
+                  const bindRes = await bindReferralRelationViaBackend({
+                    referralCode: pendingRef,
+                    referredUid: user.uid,
+                    referredEmail: resolvedEmail,
+                    referredMobile: initialSync.mobile,
+                    referredName: initialSync.name,
+                    isNewRegistration: true
+                  });
+                  if (bindRes.bound) {
+                    localStorage.removeItem('quizkart_pending_referral_code');
+                  }
+                } else {
+                  await closeReferralClaimWindowViaBackend({
+                    uid: user.uid,
+                    email: resolvedEmail
+                  });
+                }
+              } catch {}
+            })();
           }
         } catch (err) {
           console.warn('Firebase profile sync notice:', err);
@@ -3336,6 +3414,7 @@ export default function App() {
     countryCode?: string;
     avatarUrl?: string;
     isExistingLogin?: boolean;
+    referralCode?: string;
   }) => {
     const nowIso = new Date().toISOString();
     const todayDateOnly = nowIso.split('T')[0];
@@ -3663,6 +3742,61 @@ export default function App() {
 
     setCurrentTab('home');
     handleShowNotice(`Welcome ${updatedProfile.name}!`);
+
+    // Ensure unique permanent referral code on backend & validate pending ?ref= invite on new registration
+    const targetEmail = updatedProfile.email;
+    const targetUid = updatedProfile.uid;
+    const targetCustomId = updatedProfile.customUserId || updatedProfile.id;
+    const targetMobile = updatedProfile.mobile;
+    const targetName = updatedProfile.name;
+    const shouldBindPendingRef = !isExistingLoginFlow;
+    const submittedCode = String(userData.referralCode || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+
+    void (async () => {
+      const codeRes = await ensureUserReferralCodeViaBackend({
+        uid: targetUid,
+        email: targetEmail,
+        customUserId: targetCustomId
+      });
+      if (codeRes?.referrals) {
+        setUserProfile((prev) => {
+          if (!prev || (prev.email || '').toLowerCase() !== (targetEmail || '').toLowerCase()) return prev;
+          const next = { ...prev, referrals: codeRes.referrals };
+          try {
+            localStorage.setItem('quizkart_user_profile', JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+      }
+      if (shouldBindPendingRef) {
+        try {
+          const pendingRef =
+            submittedCode ||
+            (localStorage.getItem('quizkart_pending_referral_code') || '')
+              .trim()
+              .toUpperCase()
+              .replace(/[^A-Z0-9_-]/g, '');
+          if (pendingRef) {
+            const bindRes = await bindReferralRelationViaBackend({
+              referralCode: pendingRef,
+              referredUid: targetUid,
+              referredEmail: targetEmail,
+              referredMobile: targetMobile,
+              referredName: targetName,
+              isNewRegistration: true
+            });
+            if (bindRes.bound) {
+              localStorage.removeItem('quizkart_pending_referral_code');
+            }
+          } else {
+            await closeReferralClaimWindowViaBackend({
+              uid: targetUid,
+              email: targetEmail
+            });
+          }
+        } catch {}
+      }
+    })();
   }, [userProfile, currentUser, handleShowNotice, userQuizAttempts, quizQuestions]);
 
   // Dedicated profile update handler with synchronous localStorage & cloud persistence
@@ -4047,6 +4181,22 @@ export default function App() {
     };
   }, [isAdminPageActive]);
 
+  // Preserve browser/device Back navigation from dedicated Referral History / Program Details screens
+  useEffect(() => {
+    const handleReferralPopState = (event: PopStateEvent) => {
+      const stateTab = event.state?.quizkartReferralTab;
+      if (stateTab === 'referral_history' || stateTab === 'referral_details') {
+        setCurrentTab(stateTab);
+        return;
+      }
+      setCurrentTab((prev) =>
+        prev === 'referral_history' || prev === 'referral_details' ? 'profile' : prev
+      );
+    };
+    window.addEventListener('popstate', handleReferralPopState);
+    return () => window.removeEventListener('popstate', handleReferralPopState);
+  }, []);
+
   // Clean URL hash helper (removes #admin-gate-99 dynamically from address bar)
   const clearAdminHash = () => {
     if (typeof window === 'undefined') return;
@@ -4106,181 +4256,217 @@ export default function App() {
     handleLaunchQuiz(true);
   };
 
+  const isJoiningContestRef = React.useRef<boolean>(false);
+
   // Handler upon clicking 'Confirm & Join Arena' inside Wallet Entry Confirmation Modal
   const handleConfirmWalletEntry = () => {
-    setIsWalletConfirmModalOpen(false);
-    const feeToDeduct = isPracticeMode ? 0 : activeContestEntryFee;
+    if (isJoiningContestRef.current) return;
+    isJoiningContestRef.current = true;
+    try {
+      setIsWalletConfirmModalOpen(false);
+      const feeToDeduct = isPracticeMode ? 0 : activeContestEntryFee;
 
-    // Instantly deduct entry fee from deposited funds first, overflowing into settled winnings only when deposit is exhausted
-    if (feeToDeduct > 0) {
-      setUserProfile(prev => {
-        const currentBal = Math.max(0, Number(prev.walletBalance) || 0);
-        const currentWinningsSpent = Math.max(0, Number(prev.winningsSpentOnEntries) || 0);
-        const availBefore = contestBackend.getWithdrawableBalance(
-          prev.uid || prev.id || '',
-          prev.email,
-          withdrawals,
-          prev.totalWonAmount,
-          currentBal,
-          userQuizAttemptsRef.current,
-          { entryFeesSpentOnWinnings: currentWinningsSpent }
-        );
-        const overflowFromWinnings = Math.max(
-          0,
-          Math.min(
-            availBefore.withdrawableBalance,
-            feeToDeduct - availBefore.depositedNonWithdrawableBalance
-          )
-        );
-        const nextBal = Math.max(0, currentBal - feeToDeduct);
-        const updated = {
-          ...prev,
-          walletBalance: nextBal,
-          winningsSpentOnEntries: currentWinningsSpent + overflowFromWinnings,
-          updatedAt: new Date().toISOString()
-        };
-        try {
-          localStorage.setItem('quizkart_user_profile', JSON.stringify(updated));
-        } catch {}
-        return updated;
-      });
-    }
-
-    // STRICT ON-DEMAND SEQUENTIAL ASSIGNMENT (JOIN/RE-JOIN):
-    // 1. Dynamic Mapping on Action: Map User IDs to question boxes strictly on-demand when a user explicitly clicks "Join Now" or "Re-join".
-    // 2. Sequential Order Allocation: The first user to join/re-join gets the first available box (QK-USR-1001),
-    //    the second gets the next box (QK-USR-1002), and so on, permanently replacing "Unassigned" on that box in strict sequential order.
-    const deletedSet = questionPoolManager.getDeletedQuestionIds();
-    const cleanPool = quizQuestions.filter(q => q && q.id != null && !deletedSet.has(Number(q.id)) && !isOldMockQuestion(q));
-
-    if (cleanPool.length > 0) {
-      const canonicalUserId = canonicalizeUserId(userProfile?.id);
-      const isRetake = hasUserCompletedCurrentContest;
-
-      const assignResult = assignNextSequentialBlockOnDemand({
-        userId: canonicalUserId,
-        allQuestions: quizQuestions,
-        isRejoin: isRetake,
-        onQuestionsUpdated: setQuizQuestions
-      });
-
-      if (assignResult.updatedPool && assignResult.updatedPool.length > 0) {
-        setQuizQuestions(assignResult.updatedPool);
+      if (!isPracticeMode) {
+        if (userProfile.isBlocked) {
+          soundFx.playWrong();
+          showTunedToast("Account Blocked by Admin: You are restricted from joining quizzes.");
+          return;
+        }
+        if (!isContestLive || !activeContest?.id) {
+          showTunedToast("No contest live right now. Stay tuned for the next round!");
+          return;
+        }
+        const currentBal = Math.max(0, Number(userProfile.walletBalance) || 0);
+        if (feeToDeduct > 0 && currentBal < feeToDeduct) {
+          soundFx.playWrong();
+          showTunedToast(`Insufficient wallet balance. Required ₹${feeToDeduct} to join this contest.`);
+          return;
+        }
+        const maxCap = activeContest.maxParticipants || poolData.targetParticipants || 50;
+        const activeJoinedCount = contestBackend.getActiveEntries(activeContest.id).length;
+        if (activeJoinedCount >= maxCap && !contestBackend.getActiveUserEntry(activeContest.id, auth.currentUser?.uid || userProfile.uid || userProfile.id || '')) {
+          soundFx.playWrong();
+          showTunedToast("Contest Full! Stay tuned for the next contest.");
+          return;
+        }
       }
-    }
 
-    if (!isPracticeMode && activeContest?.id && userProfile?.id) {
-      const canonicalUserId = canonicalizeUserId(userProfile.id);
-      const joinKey = `${canonicalUserId}_${activeContest.id}`;
-      try {
-        localStorage.setItem(`quizkart_user_contest_joined_${joinKey}`, 'true');
-      } catch {}
-      setJoinedContestKeys(prev => prev.includes(joinKey) ? prev : [...prev, joinKey]);
-
-      // QUIZKART BACKEND: Atomic Join & Re-Join Processing (Req 1, 2, 3, 5)
-      try {
-        const contestId = activeContest.id;
-        const ownerUid = auth.currentUser?.uid || userProfile.uid || userProfile.id || (userProfile.email ? `usr-${userProfile.email.replace(/[^a-zA-Z0-9]/g, '_')}` : `usr-${Date.now()}`);
-        const userEmail = userProfile.email || auth.currentUser?.email || 'player@quizkart.in';
-        const userName = userProfile.name || 'Contestant';
-        const feeRupees = feeToDeduct > 0 ? feeToDeduct : (activeContest.entryFee || 100);
-
-        const joinResult = contestBackend.joinContest({
-          contestId,
-          ownerUid,
-          userEmail,
-          userName,
-          avatarUrl: userProfile.avatarUrl,
-          city: userProfile.address?.city,
-          state: userProfile.address?.state,
-          entryFeeRupees: feeRupees,
-          paymentVerified: true
-        });
-
-        // Store active entry ID in session
-        try {
-          sessionStorage.setItem(`quizkart_active_entry_${contestId}_${ownerUid}`, joinResult.entry.entryId);
-        } catch {}
-
-        // Update realActiveParticipants strictly to confirmed active joins
-        setRealActiveParticipants(joinResult.poolCalculation.confirmedPaidEntries);
-        try {
-          localStorage.setItem('quizkart_real_active_participants', String(joinResult.poolCalculation.confirmedPaidEntries));
-        } catch {}
-
-        // Update ONLY this specific contest state with Real Joins, Prize Pool, Winner Slots, Revenue
-        setContests(prev => {
-          const updated = prev.map(c => {
-            if (c.id === contestId) {
-              const confirmedCount = joinResult.poolCalculation.confirmedPaidEntries;
-              const rev = joinResult.poolCalculation.totalRevenueRupees;
-              const targetCap = c.maxParticipants || poolData.targetParticipants || 50;
-              const isNowFull = confirmedCount >= targetCap;
-              return {
-                ...c,
-                realJoins: confirmedCount,
-                totalRevenue: rev,
-                confirmedPaidEntries: confirmedCount,
-                prizePoolPaise: joinResult.poolCalculation.prizePoolPaise,
-                referralPoolPaise: joinResult.poolCalculation.referralPoolPaise,
-                platformMarginPaise: joinResult.poolCalculation.platformMarginPaise,
-                winnerSlots: joinResult.poolCalculation.winnerSlots,
-                cashConfig: c.cashConfig ? {
-                  ...c.cashConfig,
-                  prizePool: joinResult.poolCalculation.prizePoolRupees
-                } : undefined,
-                status: isNowFull ? ('full' as const) : c.status
-              };
-            }
-            return c;
-          });
+      // Instantly deduct entry fee from deposited funds first, overflowing into settled winnings only when deposit is exhausted
+      if (feeToDeduct > 0) {
+        setUserProfile(prev => {
+          const currentBal = Math.max(0, Number(prev.walletBalance) || 0);
+          const currentWinningsSpent = Math.max(0, Number(prev.winningsSpentOnEntries) || 0);
+          const availBefore = contestBackend.getWithdrawableBalance(
+            prev.uid || prev.id || '',
+            prev.email,
+            withdrawals,
+            prev.totalWonAmount,
+            currentBal,
+            userQuizAttemptsRef.current,
+            { entryFeesSpentOnWinnings: currentWinningsSpent }
+          );
+          const overflowFromWinnings = Math.max(
+            0,
+            Math.min(
+              availBefore.withdrawableBalance,
+              feeToDeduct - availBefore.depositedNonWithdrawableBalance
+            )
+          );
+          const nextBal = Math.max(0, currentBal - feeToDeduct);
+          const updated = {
+            ...prev,
+            walletBalance: nextBal,
+            winningsSpentOnEntries: currentWinningsSpent + overflowFromWinnings,
+            updatedAt: new Date().toISOString()
+          };
           try {
-            localStorage.setItem('quizkart_active_contests', JSON.stringify(updated));
+            localStorage.setItem('quizkart_user_profile', JSON.stringify(updated));
           } catch {}
-          if (!isFirestoreQuotaExceeded()) {
-            const joinedContest = updated.find(c => c.id === contestId);
-            if (joinedContest) {
-              saveContestToFirestore(joinedContest).catch(() => {});
-            }
-          }
           return updated;
         });
-
-        // Update PoolEconomics data
-        setPoolData(prev => ({
-          ...prev,
-          activeParticipants: joinResult.poolCalculation.confirmedPaidEntries,
-          totalPoolAmount: joinResult.poolCalculation.prizePoolRupees,
-          productPrizeValue: joinResult.poolCalculation.prizePoolRupees
-        }));
-
-        // Persist entry and financial audit ledger to Firestore
-        saveContestEntryToFirestore(joinResult.entry).catch(() => {});
-        saveFinancialLedgerToFirestore(joinResult.ledgerRecord).catch(() => {});
-        if (joinResult.replacedEntry) {
-          saveContestEntryToFirestore(joinResult.replacedEntry).catch(() => {});
-        }
-
-        // If re-join, immediately update public leaderboard to invalidate old entry
-        if (joinResult.isRejoin) {
-          const updatedLb = mapEntriesToLeaderboard(
-            joinResult.activeEntries,
-            ownerUid,
-            activeContest.type === 'product',
-            todayPrize?.brand,
-            todayPrize?.retailValue
-          );
-          setLeaderboard(updatedLb);
-          try {
-            localStorage.setItem('quizkart_leaderboard', JSON.stringify(updatedLb));
-          } catch {}
-        }
-      } catch (backendJoinErr) {
-        console.warn('Backend contest join error notice:', backendJoinErr);
       }
-    }
 
-    handleLaunchQuiz(isPracticeMode);
+      // STRICT ON-DEMAND SEQUENTIAL ASSIGNMENT (JOIN/RE-JOIN):
+      const deletedSet = questionPoolManager.getDeletedQuestionIds();
+      const cleanPool = quizQuestions.filter(q => q && q.id != null && !deletedSet.has(Number(q.id)) && !isOldMockQuestion(q));
+
+      if (cleanPool.length > 0) {
+        const canonicalUserId = canonicalizeUserId(userProfile?.id);
+        const isRetake = hasUserCompletedCurrentContest;
+
+        const assignResult = assignNextSequentialBlockOnDemand({
+          userId: canonicalUserId,
+          allQuestions: quizQuestions,
+          isRejoin: isRetake,
+          onQuestionsUpdated: setQuizQuestions
+        });
+
+        if (assignResult.updatedPool && assignResult.updatedPool.length > 0) {
+          setQuizQuestions(assignResult.updatedPool);
+        }
+      }
+
+      if (!isPracticeMode && activeContest?.id && userProfile?.id) {
+        const canonicalUserId = canonicalizeUserId(userProfile.id);
+        const joinKey = `${canonicalUserId}_${activeContest.id}`;
+        try {
+          localStorage.setItem(`quizkart_user_contest_joined_${joinKey}`, 'true');
+        } catch {}
+        setJoinedContestKeys(prev => prev.includes(joinKey) ? prev : [...prev, joinKey]);
+
+        // QUIZKART BACKEND: Atomic Join & Re-Join Processing
+        try {
+          const contestId = activeContest.id;
+          const ownerUid = auth.currentUser?.uid || userProfile.uid || userProfile.id || (userProfile.email ? `usr-${userProfile.email.replace(/[^a-zA-Z0-9]/g, '_')}` : `usr-${Date.now()}`);
+          const userEmail = userProfile.email || auth.currentUser?.email || 'player@quizkart.in';
+          const userName = userProfile.name || 'Contestant';
+          const feeRupees = feeToDeduct > 0 ? feeToDeduct : (activeContest.entryFee || 100);
+
+          const joinResult = contestBackend.joinContest({
+            contestId,
+            ownerUid,
+            userEmail,
+            userName,
+            avatarUrl: userProfile.avatarUrl,
+            city: userProfile.address?.city,
+            state: userProfile.address?.state,
+            entryFeeRupees: feeRupees,
+            paymentVerified: true
+          });
+
+          try {
+            sessionStorage.setItem(`quizkart_active_entry_${contestId}_${ownerUid}`, joinResult.entry.entryId);
+          } catch {}
+
+          setRealActiveParticipants(joinResult.poolCalculation.confirmedPaidEntries);
+          try {
+            localStorage.setItem('quizkart_real_active_participants', String(joinResult.poolCalculation.confirmedPaidEntries));
+          } catch {}
+
+          setContests(prev => {
+            const updated = prev.map(c => {
+              if (c.id === contestId) {
+                const confirmedCount = joinResult.poolCalculation.confirmedPaidEntries;
+                const rev = joinResult.poolCalculation.totalRevenueRupees;
+                const targetCap = c.maxParticipants || poolData.targetParticipants || 50;
+                const isNowFull = confirmedCount >= targetCap;
+                return {
+                  ...c,
+                  realJoins: confirmedCount,
+                  totalRevenue: rev,
+                  confirmedPaidEntries: confirmedCount,
+                  prizePoolPaise: joinResult.poolCalculation.prizePoolPaise,
+                  referralPoolPaise: joinResult.poolCalculation.referralPoolPaise,
+                  platformMarginPaise: joinResult.poolCalculation.platformMarginPaise,
+                  winnerSlots: joinResult.poolCalculation.winnerSlots,
+                  cashConfig: c.cashConfig ? {
+                    ...c.cashConfig,
+                    prizePool: joinResult.poolCalculation.prizePoolRupees
+                  } : undefined,
+                  status: isNowFull ? ('full' as const) : c.status
+                };
+              }
+              return c;
+            });
+            try {
+              localStorage.setItem('quizkart_active_contests', JSON.stringify(updated));
+            } catch {}
+            if (!isFirestoreQuotaExceeded()) {
+              const joinedContest = updated.find(c => c.id === contestId);
+              if (joinedContest) {
+                saveContestToFirestore(joinedContest).catch(() => {});
+              }
+            }
+            return updated;
+          });
+
+          setPoolData(prev => ({
+            ...prev,
+            activeParticipants: joinResult.poolCalculation.confirmedPaidEntries,
+            totalPoolAmount: joinResult.poolCalculation.prizePoolRupees,
+            productPrizeValue: joinResult.poolCalculation.prizePoolRupees
+          }));
+
+          // Persist entry, replaced old entry (if re-join), and audit ledger, then trigger server ranking sync
+          const entryPersistTasks: Promise<void>[] = [
+            saveContestEntryToFirestore(joinResult.entry).catch(() => {}),
+            saveFinancialLedgerToFirestore(joinResult.ledgerRecord).catch(() => {})
+          ];
+          if (joinResult.replacedEntry) {
+            entryPersistTasks.push(saveContestEntryToFirestore(joinResult.replacedEntry).catch(() => {}));
+          }
+          Promise.all(entryPersistTasks)
+            .then(() => {
+              fetch(`/api/contests/${encodeURIComponent(contestId)}/recalculate-live`, {
+                method: 'POST'
+              }).catch(() => {});
+            })
+            .catch(() => {});
+
+          if (joinResult.isRejoin) {
+            const updatedLb = mapEntriesToLeaderboard(
+              joinResult.activeEntries,
+              ownerUid,
+              activeContest.type === 'product',
+              todayPrize?.brand,
+              todayPrize?.retailValue
+            );
+            setLeaderboard(updatedLb);
+            try {
+              localStorage.setItem('quizkart_leaderboard', JSON.stringify(updatedLb));
+            } catch {}
+          }
+        } catch (backendJoinErr) {
+          console.warn('Backend contest join error notice:', backendJoinErr);
+        }
+      }
+
+      handleLaunchQuiz(isPracticeMode);
+    } finally {
+      setTimeout(() => {
+        isJoiningContestRef.current = false;
+      }, 600);
+    }
   };
 
   // Handler when user clicks '+ Add Funds to Wallet' inside Wallet Modal
@@ -4449,7 +4635,13 @@ export default function App() {
     }
 
     if (submitResult.entry) {
-      saveContestEntryToFirestore(submitResult.entry).catch(() => {});
+      saveContestEntryToFirestore(submitResult.entry)
+        .then(() => {
+          fetch(`/api/contests/${encodeURIComponent(contestId)}/recalculate-live`, {
+            method: 'POST'
+          }).catch(() => {});
+        })
+        .catch(() => {});
     }
 
     // Save ONLY the submitting user's own leaderboard entry to Firestore to avoid overwriting other users' scores
@@ -4662,18 +4854,14 @@ export default function App() {
         return updatedProfile;
       });
 
-      setPoolData(prev => {
-        const nextParticipants = prev.activeParticipants + 1;
-        const total = nextParticipants * prev.entryFee;
-        return {
+      if (submitResult.poolCalculation) {
+        setPoolData(prev => ({
           ...prev,
-          activeParticipants: nextParticipants,
-          totalPoolAmount: total,
-          productPrizeValue: Math.round(total * (prev.productSharePercentage / 100)),
-          runnerUpPoolValue: Math.round(total * (prev.runnerUpCashbackPercentage / 100)),
-          platformFeeValue: Math.round(total * (prev.platformFeePercentage / 100))
-        };
-      });
+          activeParticipants: submitResult.poolCalculation!.confirmedPaidEntries,
+          totalPoolAmount: submitResult.poolCalculation!.prizePoolRupees,
+          productPrizeValue: submitResult.poolCalculation!.prizePoolRupees
+        }));
+      }
     }
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -4792,7 +4980,7 @@ export default function App() {
   }
 
   const isTestTakingActive = currentTab === 'quiz_arena' && !lastQuizResult;
-  const isStandalonePage = currentTab === 'deposit' || currentTab === 'history' || currentTab === 'edit_profile' || currentTab === 'withdrawal';
+  const isStandalonePage = currentTab === 'deposit' || currentTab === 'history' || currentTab === 'edit_profile' || currentTab === 'withdrawal' || currentTab === 'referral_history' || currentTab === 'referral_details';
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FFFFFF] text-slate-900 antialiased selection:bg-blue-600 selection:text-white relative" style={{ backgroundColor: '#FFFFFF' }}>
@@ -5152,6 +5340,24 @@ export default function App() {
               setCurrentTab('history');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
+            onOpenReferralHistory={() => {
+              try {
+                if (window.history?.pushState && window.history.state?.quizkartReferralTab !== 'referral_history') {
+                  window.history.pushState({ quizkartReferralTab: 'referral_history' }, '');
+                }
+              } catch {}
+              setCurrentTab('referral_history');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenProgramDetails={() => {
+              try {
+                if (window.history?.pushState && window.history.state?.quizkartReferralTab !== 'referral_details') {
+                  window.history.pushState({ quizkartReferralTab: 'referral_details' }, '');
+                }
+              } catch {}
+              setCurrentTab('referral_details');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         )}
 
@@ -5259,6 +5465,37 @@ export default function App() {
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onShowToast={showTunedToast}
+          />
+        )}
+
+        {/* VIEW 12: DEDICATED FULL-PAGE REFERRAL HISTORY SCREEN */}
+        {currentTab === 'referral_history' && (
+          <ReferralHistoryPage
+            userProfile={userProfile}
+            onBack={() => {
+              setCurrentTab('profile');
+              try {
+                if (window.history?.state?.quizkartReferralTab) {
+                  window.history.back();
+                }
+              } catch {}
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        )}
+
+        {/* VIEW 13: DEDICATED FULL-PAGE PROGRAM DETAILS SCREEN */}
+        {currentTab === 'referral_details' && (
+          <ProgramDetailsPage
+            onBack={() => {
+              setCurrentTab('profile');
+              try {
+                if (window.history?.state?.quizkartReferralTab) {
+                  window.history.back();
+                }
+              } catch {}
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         )}
       </main>

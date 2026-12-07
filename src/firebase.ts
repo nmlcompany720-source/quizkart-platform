@@ -35,13 +35,14 @@ import {
   setLogLevel
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import { Question, ActiveContest, LeaderboardEntry, UserProfile, QuizAttemptResult, DepositRequest, WithdrawalRequest, SupportTicket, BannerSlide, ContestEntry, FinancialLedgerRecord, SecurityViolationLog } from './types';
+import { Question, ActiveContest, LeaderboardEntry, UserProfile, QuizAttemptResult, DepositRequest, WithdrawalRequest, SupportTicket, BannerSlide, ContestEntry, FinancialLedgerRecord, SecurityViolationLog, ReferralProgramConfig, ReferralProgramType, ReferralAdminAuditEntry, ReferralDetails, ReferralRecord, ReferralAttributionRecord, ReferralRewardLedgerRecord } from './types';
 import { isDemoSeedUser, isConfirmedFakeDisplayUser } from './data/quizData';
 import { prepareContestForFirestore, sanitizeContestSynchronous, compressImage, MAX_DATA_URL_LENGTH } from './utils/imageCompressor';
 import { ensureLocalStorageHeadroomForAuth, isStorageQuotaError } from './utils/storageHygiene';
 import { contestBackend } from './backend/contestEngine';
 import { parseTransactionTimeMs, formatDepositId, formatWithdrawalId, extractSequentialWithdrawalNumber, formatDepositTimestamp } from './utils/depositUtils';
 import { normalizeQuestionBilingualFields } from './utils/questionLocalization';
+import { DEFAULT_REFERRAL_PROGRAM_CONFIG, normalizeReferralProgramConfig, cacheReferralProgramConfig, getCachedReferralProgramConfig } from './utils/referralProgram';
 
 // Initialize Primary Firebase App (Player Storefront & Public Subscriptions)
 export const app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfig);
@@ -2218,7 +2219,12 @@ export function normalizeAndDeduplicateFirestoreUsers(
         mobile: (preferIncoming ? userObj.mobile : existing.mobile) || existing.mobile || userObj.mobile,
         countryCode: (preferIncoming ? userObj.countryCode : existing.countryCode) || existing.countryCode || userObj.countryCode,
         email: (preferIncoming ? (cleanEmail || userObj.email) : existing.email) || cleanEmail || existing.email || userObj.email,
-        avatarUrl: (preferIncoming ? userObj.avatarUrl : existing.avatarUrl) || existing.avatarUrl || userObj.avatarUrl
+        avatarUrl: (preferIncoming ? userObj.avatarUrl : existing.avatarUrl) || existing.avatarUrl || userObj.avatarUrl,
+        referrals:
+          (existing.referrals?.history?.length || 0) > (userObj.referrals?.history?.length || 0)
+            ? existing.referrals
+            : (userObj.referrals?.referralCode ? userObj.referrals : existing.referrals),
+        referredBy: existing.referredBy || userObj.referredBy
       };
       byUid.set(targetKey, merged);
       if (cleanEmail) emailToUidKey.set(cleanEmail, targetKey);
@@ -2661,9 +2667,23 @@ export async function fetchUserProfileWithStatus(
       const rawEmailMs = new Date((dataFromEmail as any).updatedAt || 0).getTime();
       const uidUpdatedMs = Number.isFinite(rawUidMs) ? rawUidMs : 0;
       const emailUpdatedMs = Number.isFinite(rawEmailMs) ? rawEmailMs : 0;
-      const merged = emailUpdatedMs >= uidUpdatedMs
+      const baseMerged = emailUpdatedMs >= uidUpdatedMs
         ? { ...dataFromUid, ...dataFromEmail }
         : { ...dataFromEmail, ...dataFromUid };
+      const uidRefHistoryLen = Array.isArray(dataFromUid.referrals?.history) ? dataFromUid.referrals!.history.length : 0;
+      const emailRefHistoryLen = Array.isArray(dataFromEmail.referrals?.history) ? dataFromEmail.referrals!.history.length : 0;
+      const mergedReferrals = uidRefHistoryLen > emailRefHistoryLen
+        ? dataFromUid.referrals
+        : (emailRefHistoryLen > uidRefHistoryLen
+            ? dataFromEmail.referrals
+            : (dataFromUid.referrals?.referralCode ? dataFromUid.referrals : dataFromEmail.referrals));
+      const merged = {
+        ...baseMerged,
+        ...(mergedReferrals ? { referrals: mergedReferrals } : {}),
+        ...((dataFromUid.referredBy || dataFromEmail.referredBy)
+          ? { referredBy: dataFromUid.referredBy || dataFromEmail.referredBy }
+          : {})
+      };
       const validId = (merged?.customUserId || merged?.id || '').trim();
       if (validId && /^(?:QK-)?USR-\d+$/i.test(validId) && uid && uid !== safeEmailDocId && emailUpdatedMs > uidUpdatedMs) {
         setDoc(doc(db, 'users', uid), {
@@ -4478,11 +4498,200 @@ export function subscribeToDepositsFromFirestore(
   );
 }
 
+export async function deleteDepositsFromFirestore(
+  targets: Array<{ id: string; firestoreDocId?: string }>
+): Promise<{
+  ok: boolean;
+  deletedIds: string[];
+  failed: Array<{ id: string; error: string }>;
+  error?: string;
+}> {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return { ok: true, deletedIds: [], failed: [] };
+  }
+
+  await waitForFirebaseAuthReady();
+  const adminCtx = getActiveAdminAuthContext();
+  if (!isFirebaseVerifiedAdmin(adminCtx.user) || !adminCtx.user) {
+    const authErr = `Authorized Admin Google sign-in required (${AUTHORIZED_ADMIN_EMAIL}) to permanently delete deposit records.`;
+    return {
+      ok: false,
+      deletedIds: [],
+      failed: targets.map((t) => ({ id: t.id, error: authErr })),
+      error: authErr
+    };
+  }
+
+  if (typeof adminCtx.user.getIdToken === 'function') {
+    await adminCtx.user.getIdToken(false).catch(() => '');
+  }
+
+  const targetDb = adminCtx.firestore;
+  const deletedIds: string[] = [];
+  const failed: Array<{ id: string; error: string }> = [];
+
+  const deleteDepositDocRefViaSdkOrRest = async (docId: string): Promise<void> => {
+    const docRef = doc(targetDb, 'deposits', docId);
+    try {
+      await runWithTransientFirestoreBackoff(async () => {
+        await deleteDoc(docRef);
+        recordFirestoreTelemetry('write', 1, 'deposits:delete');
+      }, { maxRetries: 1 });
+      return;
+    } catch (sdkErr: any) {
+      let activeErr = sdkErr;
+      const initialInfo = classifyFirestoreError(activeErr);
+      if (initialInfo.canonicalCode === 'UNAUTHENTICATED' && adminCtx.user && typeof adminCtx.user.getIdToken === 'function') {
+        try {
+          await adminCtx.user.getIdToken(true);
+          await deleteDoc(docRef);
+          recordFirestoreTelemetry('write', 1, 'deposits:delete');
+          return;
+        } catch (retryErr) {
+          activeErr = retryErr;
+        }
+      }
+
+      const finalInfo = classifyFirestoreError(activeErr);
+      if (finalInfo.canonicalCode === 'RESOURCE_EXHAUSTED') {
+        handlePossibleQuotaError(activeErr);
+        throw activeErr;
+      }
+
+      if (
+        (finalInfo.canonicalCode === 'PERMISSION_DENIED' || finalInfo.canonicalCode === 'UNAUTHENTICATED') &&
+        typeof fetch !== 'undefined'
+      ) {
+        const res = await fetchFirestoreRestWithAuthRetry(
+          `${getFirestoreRestBase()}/deposits/${encodeURIComponent(docId)}`,
+          { method: 'DELETE' },
+          true
+        );
+        if (res.ok || res.status === 404) {
+          recordFirestoreTelemetry('write', 1, 'deposits:restDelete');
+          return;
+        }
+        const bodyText = await res.text().catch(() => '');
+        const restErr = classifyRestHttpStatusError(res.status, bodyText);
+        if (restErr.code === 'resource-exhausted') {
+          handlePossibleQuotaError(restErr);
+        }
+        throw restErr;
+      }
+
+      throw activeErr;
+    }
+  };
+
+  const resolveDepositDocIds = async (target: { id: string; firestoreDocId?: string }): Promise<string[]> => {
+    const matchedDocIds = new Set<string>();
+    const rawId = String(target.id || '').trim();
+    const normId = rawId ? formatDepositId(rawId) : '';
+    const directCandidates = Array.from(
+      new Set([String(target.firestoreDocId || '').trim(), rawId, normId].filter(Boolean))
+    );
+
+    let readBlockedErr: any = null;
+
+    for (const candidate of directCandidates) {
+      try {
+        const snap = await getDoc(doc(targetDb, 'deposits', candidate));
+        recordFirestoreTelemetry('read', 1, 'deposits:resolveDelete');
+        if (snap.exists()) {
+          matchedDocIds.add(snap.id);
+        }
+      } catch (err: any) {
+        const info = classifyFirestoreError(err);
+        if (info.canonicalCode === 'RESOURCE_EXHAUSTED') {
+          handlePossibleQuotaError(err);
+          throw err;
+        }
+        if (info.canonicalCode === 'UNAUTHENTICATED' && adminCtx.user && typeof adminCtx.user.getIdToken === 'function') {
+          try {
+            await adminCtx.user.getIdToken(true);
+            const retrySnap = await getDoc(doc(targetDb, 'deposits', candidate));
+            if (retrySnap.exists()) {
+              matchedDocIds.add(retrySnap.id);
+              continue;
+            }
+          } catch (retryErr) {
+            readBlockedErr = retryErr;
+          }
+        } else {
+          readBlockedErr = err;
+        }
+      }
+    }
+
+    if (matchedDocIds.size === 0) {
+      for (const candidate of Array.from(new Set([rawId, normId].filter(Boolean)))) {
+        for (const fieldPath of ['id', 'requestId'] as const) {
+          try {
+            const qSnap = await getDocs(
+              query(collection(targetDb, 'deposits'), where(fieldPath, '==', candidate), limit(5))
+            );
+            recordFirestoreTelemetry('read', Math.max(1, qSnap.size), 'deposits:queryDelete');
+            qSnap.forEach((d) => matchedDocIds.add(d.id));
+          } catch (err: any) {
+            const info = classifyFirestoreError(err);
+            if (info.canonicalCode === 'RESOURCE_EXHAUSTED') {
+              handlePossibleQuotaError(err);
+              throw err;
+            }
+            if (!readBlockedErr) readBlockedErr = err;
+          }
+        }
+      }
+    }
+
+    if (matchedDocIds.size === 0 && readBlockedErr) {
+      for (const candidate of directCandidates) {
+        const restFound = await findDepositByIdViaRest(candidate, true, { throwOnFatalError: true });
+        if (restFound?.docId) {
+          matchedDocIds.add(restFound.docId);
+        }
+      }
+    }
+
+    return Array.from(matchedDocIds);
+  };
+
+  for (const target of targets) {
+    if (!target || !target.id) continue;
+    try {
+      const resolvedIds = await resolveDepositDocIds(target);
+      for (const docId of resolvedIds) {
+        await deleteDepositDocRefViaSdkOrRest(docId);
+      }
+      deletedIds.push(target.id);
+    } catch (err: any) {
+      handlePossibleQuotaError(err);
+      recordFirestoreErrorTelemetry(err, 'deleteDepositsFromFirestore', 'deposit_action_failed');
+      failed.push({
+        id: target.id,
+        error: getFriendlyFirestoreErrorMessage(err, `delete deposit ${formatDepositId(target.id)}`)
+      });
+    }
+  }
+
+  if (deletedIds.length > 0) {
+    clearFirestoreQuotaExceeded();
+    clearDepositsRestCache();
+  }
+
+  return {
+    ok: failed.length === 0,
+    deletedIds,
+    failed,
+    error: failed[0]?.error
+  };
+}
+
 export async function deleteDepositFromFirestore(depositId: string): Promise<void> {
-  // STRICT ZERO-DELETION POLICY:
-  // Historical financial records are never deleted from Firestore.
-  // When an admin or user cancels a record, its status is updated to 'cancelled'.
-  await updateDepositStatusInFirestore(depositId, 'cancelled');
+  const res = await deleteDepositsFromFirestore([{ id: depositId }]);
+  if (!res.ok) {
+    throw new Error(res.error || `Failed to delete deposit ${depositId} from Firestore.`);
+  }
 }
 
 export async function saveDepositQrToFirestore(qrDataUrl: string): Promise<void> {
@@ -4581,6 +4790,370 @@ export function subscribeToQuizTimer(callback: (seconds: number) => void): () =>
     },
     callback
   );
+}
+
+// Referral Program Configuration Persistence & Trusted Backend Referral Bridges
+export async function fetchReferralProgramConfigFromFirestore(): Promise<ReferralProgramConfig> {
+  if (typeof fetch !== 'undefined') {
+    try {
+      const res = await fetch('/api/referrals/config');
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.ok && json?.config) {
+          return cacheReferralProgramConfig(normalizeReferralProgramConfig(json.config));
+        }
+      }
+    } catch {
+      // Fallback to Firestore client SDK
+    }
+  }
+  if (isFirestoreQuotaExceeded()) {
+    return getCachedReferralProgramConfig();
+  }
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'referral_program'));
+    recordFirestoreTelemetry('read', 1, 'settings:referral_program');
+    if (snap.exists()) {
+      const data = snap.data() as any;
+      const rawPayload = data?.config || data;
+      const normalized = normalizeReferralProgramConfig(rawPayload);
+      return cacheReferralProgramConfig(normalized);
+    }
+  } catch (error) {
+    handlePossibleQuotaError(error);
+  }
+  return cacheReferralProgramConfig(DEFAULT_REFERRAL_PROGRAM_CONFIG);
+}
+
+export async function saveReferralProgramConfigToFirestore(
+  nextConfig: ReferralProgramConfig,
+  auditContext: { program: ReferralProgramType | 'system'; action: string; details: string }
+): Promise<ReferralProgramConfig> {
+  await waitForFirebaseAuthReady();
+  const adminCtx = getActiveAdminAuthContext();
+  if (!isFirebaseVerifiedAdmin(adminCtx.user) || !adminCtx.user) {
+    throw new Error(`Authorized Admin Google sign-in (${AUTHORIZED_ADMIN_EMAIL}) required to update referral settings.`);
+  }
+
+  const normalizedBase = normalizeReferralProgramConfig(nextConfig);
+  const idToken =
+    typeof adminCtx.user.getIdToken === 'function'
+      ? await adminCtx.user.getIdToken(false).catch(() => '')
+      : '';
+
+  if (typeof fetch !== 'undefined') {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
+    const res = await fetch('/api/admin/referral-config', {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({ config: normalizedBase, auditContext })
+    });
+    const json = await res.json().catch(() => null);
+    if (res.ok && json?.ok && json?.config) {
+      return cacheReferralProgramConfig(normalizeReferralProgramConfig(json.config));
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(json?.error || `Authorized Admin Google sign-in (${AUTHORIZED_ADMIN_EMAIL}) required.`);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const adminEmail = (adminCtx.user.email || AUTHORIZED_ADMIN_EMAIL).trim().toLowerCase();
+  const auditEntry: ReferralAdminAuditEntry = {
+    id: `REF-AUD-${Date.now()}`,
+    timestamp: nowIso,
+    adminEmail,
+    program: auditContext.program,
+    action: auditContext.action,
+    details: auditContext.details
+  };
+  const finalConfig = normalizeReferralProgramConfig({
+    ...normalizedBase,
+    depositShare: {
+      ...normalizedBase.depositShare,
+      updatedAt: auditContext.program === 'deposit_share' ? nowIso : normalizedBase.depositShare.updatedAt,
+      updatedBy: auditContext.program === 'deposit_share' ? adminEmail : normalizedBase.depositShare.updatedBy
+    },
+    fixedBonus: {
+      ...normalizedBase.fixedBonus,
+      updatedAt: auditContext.program === 'fixed_bonus' ? nowIso : normalizedBase.fixedBonus.updatedAt,
+      updatedBy: auditContext.program === 'fixed_bonus' ? adminEmail : normalizedBase.fixedBonus.updatedBy
+    },
+    auditLogs: [auditEntry, ...(normalizedBase.auditLogs || [])].slice(0, 25),
+    updatedAt: nowIso,
+    updatedBy: adminEmail
+  });
+
+  if (isFirestoreQuotaExceeded()) {
+    return cacheReferralProgramConfig(finalConfig);
+  }
+
+  const targetDb = adminCtx.firestore || db;
+  await setDoc(
+    doc(targetDb, 'settings', 'referral_program'),
+    {
+      key: 'referral_program',
+      config: finalConfig,
+      updatedAt: nowIso,
+      updatedBy: adminEmail
+    },
+    { merge: true }
+  );
+  recordFirestoreTelemetry('write', 1, 'settings:referral_program');
+
+  return cacheReferralProgramConfig(finalConfig);
+}
+
+export async function ensureUserReferralCodeViaBackend(params: {
+  uid?: string;
+  email?: string;
+  customUserId?: string;
+}): Promise<{ referralCode: string; referralLink: string; referrals: ReferralDetails } | null> {
+  if (typeof fetch === 'undefined' || (!params.uid && !params.email)) return null;
+  try {
+    const res = await fetch('/api/referrals/ensure-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (json?.ok && json?.referralCode && json?.referrals) {
+      return {
+        referralCode: json.referralCode,
+        referralLink: json.referralLink,
+        referrals: json.referrals as ReferralDetails
+      };
+    }
+  } catch {
+    // Non-blocking fallback handled cleanly by caller
+  }
+  return null;
+}
+
+export async function validateReferralCodeViaBackend(params: {
+  referralCode: string;
+  candidateUid?: string;
+  candidateEmail?: string;
+  candidateMobile?: string;
+}): Promise<{
+  valid: boolean;
+  referralCode?: string;
+  code?: string;
+  message: string;
+  referrerNameMasked?: string;
+}> {
+  if (typeof fetch === 'undefined' || !params.referralCode?.trim()) {
+    return { valid: false, code: 'INVALID_CODE_FORMAT', message: 'Please enter a valid referral code.' };
+  }
+  try {
+    const res = await fetch('/api/referrals/validate-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    const json = await res.json().catch(() => null);
+    if (json && typeof json.valid === 'boolean') {
+      return {
+        valid: json.valid,
+        referralCode: json.referralCode,
+        code: json.code,
+        message: json.message || (json.valid ? 'Referral Code Applied' : 'Invalid referral code.'),
+        referrerNameMasked: json.referrerNameMasked
+      };
+    }
+    return { valid: false, message: 'Unable to validate referral code.' };
+  } catch {
+    return { valid: false, message: 'Unable to validate referral code right now.' };
+  }
+}
+
+export async function closeReferralClaimWindowViaBackend(params: {
+  uid?: string;
+  email?: string;
+}): Promise<void> {
+  if (typeof fetch === 'undefined' || (!params.uid && !params.email)) return;
+  try {
+    await fetch('/api/referrals/close-claim-window', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+  } catch {
+    // Non-blocking finalization
+  }
+}
+
+export async function bindReferralRelationViaBackend(params: {
+  referralCode: string;
+  referredUid?: string;
+  referredEmail?: string;
+  referredMobile?: string;
+  referredName?: string;
+  isNewRegistration?: boolean;
+}): Promise<{ bound: boolean; code?: string; reason?: string; attributionId?: string }> {
+  if (typeof fetch === 'undefined' || !params.referralCode?.trim()) {
+    return { bound: false, reason: 'Unavailable' };
+  }
+  try {
+    const res = await fetch('/api/referrals/bind', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    const json = await res.json().catch(() => null);
+    return {
+      bound: Boolean(json?.bound),
+      code: json?.code,
+      reason: json?.reason,
+      attributionId: json?.attributionId
+    };
+  } catch {
+    return { bound: false, reason: 'Network error' };
+  }
+}
+
+export async function fetchUserReferralSummaryViaBackend(params: {
+  uid?: string;
+  email?: string;
+}): Promise<{
+  successfulReferralsCount: number;
+  rewardsEarnedAmount: number;
+  history: ReferralRecord[];
+} | null> {
+  if (typeof fetch === 'undefined' || (!params.uid && !params.email)) return null;
+  try {
+    const qs = new URLSearchParams();
+    if (params.uid) qs.set('uid', params.uid);
+    if (params.email) qs.set('email', params.email);
+    const res = await fetch(`/api/referrals/user-summary?${qs.toString()}`);
+    if (!res.ok) return null;
+    const json = await res.json().catch(() => null);
+    if (json?.ok && Array.isArray(json.history)) {
+      return {
+        successfulReferralsCount: Number(json.successfulReferralsCount || 0),
+        rewardsEarnedAmount: Number(json.rewardsEarnedAmount || 0),
+        history: json.history as ReferralRecord[]
+      };
+    }
+  } catch {
+    // Fallback cleanly to profile data
+  }
+  return null;
+}
+
+async function getAdminAuthHeaders(): Promise<Record<string, string>> {
+  const adminCtx = getActiveAdminAuthContext();
+  if (!isFirebaseVerifiedAdmin(adminCtx.user) || !adminCtx.user) {
+    throw new Error(`Authorized Admin Google sign-in (${AUTHORIZED_ADMIN_EMAIL}) required.`);
+  }
+  const idToken =
+    typeof adminCtx.user.getIdToken === 'function'
+      ? await adminCtx.user.getIdToken(false).catch(() => '')
+      : '';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (idToken) headers.Authorization = `Bearer ${idToken}`;
+  return headers;
+}
+
+export async function fetchAdminReferralOverviewViaBackend(): Promise<{
+  config: ReferralProgramConfig;
+  attributions: ReferralAttributionRecord[];
+  rewards: ReferralRewardLedgerRecord[];
+}> {
+  const headers = await getAdminAuthHeaders();
+  const res = await fetch('/api/referrals/admin/overview', {
+    method: 'GET',
+    headers,
+    credentials: 'include'
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.ok) {
+    throw new Error(json?.error || 'Unable to load referral admin overview.');
+  }
+  return {
+    config: cacheReferralProgramConfig(normalizeReferralProgramConfig(json.config)),
+    attributions: Array.isArray(json.attributions) ? json.attributions : [],
+    rewards: Array.isArray(json.rewards) ? json.rewards : []
+  };
+}
+
+export async function approveReferralRewardViaBackend(rewardId: string): Promise<ReferralRewardLedgerRecord> {
+  const headers = await getAdminAuthHeaders();
+  const res = await fetch('/api/referrals/admin/approve-reward', {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ rewardId })
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.ok || !json?.reward) {
+    throw new Error(json?.error || 'Failed to approve referral reward.');
+  }
+  return json.reward as ReferralRewardLedgerRecord;
+}
+
+export async function rejectReferralRewardViaBackend(
+  rewardId: string,
+  reason: string
+): Promise<ReferralRewardLedgerRecord> {
+  const headers = await getAdminAuthHeaders();
+  const res = await fetch('/api/referrals/admin/reject-reward', {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ rewardId, reason })
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.ok || !json?.reward) {
+    throw new Error(json?.error || 'Failed to reject referral reward.');
+  }
+  return json.reward as ReferralRewardLedgerRecord;
+}
+
+export async function payReferralRewardViaBackend(
+  rewardId: string
+): Promise<{ paid: boolean; alreadyPaid: boolean; reward: ReferralRewardLedgerRecord }> {
+  const headers = await getAdminAuthHeaders();
+  const res = await fetch('/api/referrals/admin/pay-reward', {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ rewardId })
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.ok || !json?.reward) {
+    throw new Error(json?.error || 'Failed to pay referral reward.');
+  }
+  return {
+    paid: Boolean(json.paid),
+    alreadyPaid: Boolean(json.alreadyPaid),
+    reward: json.reward as ReferralRewardLedgerRecord
+  };
+}
+
+export async function triggerReferralDepositEvaluationViaBackend(depositId: string): Promise<void> {
+  if (typeof fetch === 'undefined' || !depositId) return;
+  try {
+    const adminCtx = getActiveAdminAuthContext();
+    if (!isFirebaseVerifiedAdmin(adminCtx.user) || !adminCtx.user) return;
+    const idToken =
+      typeof adminCtx.user.getIdToken === 'function'
+        ? await adminCtx.user.getIdToken(false).catch(() => '')
+        : '';
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
+    await fetch('/api/referrals/evaluate-event', {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({ depositId })
+    }).catch(() => {});
+  } catch {
+    // Non-blocking audit/evaluation hook
+  }
 }
 
 function stripUndefinedFields<T extends Record<string, any>>(obj: T): T {
@@ -5689,6 +6262,9 @@ export async function processDepositApprovalTransaction(
       clearFirestoreQuotaExceeded();
       clearDepositsRestCache();
       recordFirestoreTelemetry('write', 2, `deposits:tx:${nextStatus}`);
+      if (!cleanResult.alreadyResolved) {
+        void triggerReferralDepositEvaluationViaBackend(activeDocId);
+      }
     } else {
       recordFirestoreErrorTelemetry(
         new Error(cleanResult.error || 'Deposit transaction failed'),
@@ -9530,6 +10106,7 @@ function mapQuizAttemptDocToSecurityLog(docId: string, data: Record<string, any>
 
   return {
     id: attemptId,
+    firestoreDocId: docId,
     incidentDisplayId,
     attemptId,
     entryId: data.entryId ? String(data.entryId) : undefined,
@@ -9856,7 +10433,213 @@ export async function updateSecurityIncidentReviewInFirestore(params: {
   }
 }
 
+/**
+ * Permanently deletes selected Anti-Cheat / Security audit log documents from Firestore quiz_attempts.
+ * Restricted strictly to the verified Admin Google account.
+ */
+export async function deleteSecurityIncidentsFromFirestore(
+  targets: Array<{ id: string; attemptId?: string; firestoreDocId?: string; incidentDisplayId?: string }>
+): Promise<{
+  ok: boolean;
+  deletedIds: string[];
+  failed: Array<{ id: string; error: string }>;
+  error?: string;
+}> {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return { ok: true, deletedIds: [], failed: [] };
+  }
 
+  await waitForFirebaseAuthReady();
+  const adminCtx = getActiveAdminAuthContext();
+  if (!isFirebaseVerifiedAdmin(adminCtx.user) || !adminCtx.user) {
+    const authErr = `Authorized Admin Google sign-in required (${AUTHORIZED_ADMIN_EMAIL}) to permanently delete security audit logs.`;
+    return {
+      ok: false,
+      deletedIds: [],
+      failed: targets.map((t) => ({ id: t.id, error: authErr })),
+      error: authErr
+    };
+  }
 
+  if (typeof adminCtx.user.getIdToken === 'function') {
+    await adminCtx.user.getIdToken(false).catch(() => '');
+  }
 
+  const targetDb = adminCtx.firestore;
+  const deletedIds: string[] = [];
+  const failed: Array<{ id: string; error: string }> = [];
+
+  const deleteAttemptDocViaSdkOrRest = async (docId: string): Promise<void> => {
+    const docRef = doc(targetDb, 'quiz_attempts', docId);
+    try {
+      await runWithTransientFirestoreBackoff(async () => {
+        await deleteDoc(docRef);
+        recordFirestoreTelemetry('write', 1, 'security:delete');
+      }, { maxRetries: 1 });
+      return;
+    } catch (sdkErr: any) {
+      let activeErr = sdkErr;
+      const initialInfo = classifyFirestoreError(activeErr);
+      if (initialInfo.canonicalCode === 'UNAUTHENTICATED' && adminCtx.user && typeof adminCtx.user.getIdToken === 'function') {
+        try {
+          await adminCtx.user.getIdToken(true);
+          await deleteDoc(docRef);
+          recordFirestoreTelemetry('write', 1, 'security:delete');
+          return;
+        } catch (retryErr) {
+          activeErr = retryErr;
+        }
+      }
+
+      const finalInfo = classifyFirestoreError(activeErr);
+      if (finalInfo.canonicalCode === 'RESOURCE_EXHAUSTED') {
+        handlePossibleQuotaError(activeErr);
+        throw activeErr;
+      }
+
+      if (
+        (finalInfo.canonicalCode === 'PERMISSION_DENIED' || finalInfo.canonicalCode === 'UNAUTHENTICATED') &&
+        typeof fetch !== 'undefined'
+      ) {
+        const res = await fetchFirestoreRestWithAuthRetry(
+          `${getFirestoreRestBase()}/quiz_attempts/${encodeURIComponent(docId)}`,
+          { method: 'DELETE' },
+          true
+        );
+        if (res.ok || res.status === 404) {
+          recordFirestoreTelemetry('write', 1, 'security:restDelete');
+          return;
+        }
+        const bodyText = await res.text().catch(() => '');
+        const restErr = classifyRestHttpStatusError(res.status, bodyText);
+        if (restErr.code === 'resource-exhausted') {
+          handlePossibleQuotaError(restErr);
+        }
+        throw restErr;
+      }
+
+      throw activeErr;
+    }
+  };
+
+  const resolveAttemptDocIds = async (target: {
+    id: string;
+    attemptId?: string;
+    firestoreDocId?: string;
+    incidentDisplayId?: string;
+  }): Promise<string[]> => {
+    const matchedDocIds = new Set<string>();
+    const directCandidates = Array.from(
+      new Set([target.firestoreDocId, target.attemptId, target.id].map((v) => String(v || '').trim()).filter(Boolean))
+    );
+
+    let readErr: any = null;
+
+    for (const candidate of directCandidates) {
+      try {
+        const snap = await getDoc(doc(targetDb, 'quiz_attempts', candidate));
+        recordFirestoreTelemetry('read', 1, 'security:resolveDelete');
+        if (snap.exists()) {
+          matchedDocIds.add(snap.id);
+        }
+      } catch (err: any) {
+        const info = classifyFirestoreError(err);
+        if (info.canonicalCode === 'RESOURCE_EXHAUSTED') {
+          handlePossibleQuotaError(err);
+          throw err;
+        }
+        if (info.canonicalCode === 'UNAUTHENTICATED' && adminCtx.user && typeof adminCtx.user.getIdToken === 'function') {
+          try {
+            await adminCtx.user.getIdToken(true);
+            const retrySnap = await getDoc(doc(targetDb, 'quiz_attempts', candidate));
+            if (retrySnap.exists()) {
+              matchedDocIds.add(retrySnap.id);
+              continue;
+            }
+          } catch (retryErr) {
+            readErr = retryErr;
+          }
+        } else {
+          readErr = err;
+        }
+      }
+    }
+
+    if (matchedDocIds.size === 0) {
+      const attemptLookupVal = String(target.attemptId || target.id || '').trim();
+      if (attemptLookupVal) {
+        try {
+          const qSnap = await getDocs(
+            query(collection(targetDb, 'quiz_attempts'), where('attemptId', '==', attemptLookupVal), limit(5))
+          );
+          recordFirestoreTelemetry('read', Math.max(1, qSnap.size), 'security:queryDeleteAttemptId');
+          qSnap.forEach((d) => matchedDocIds.add(d.id));
+        } catch (err: any) {
+          const info = classifyFirestoreError(err);
+          if (info.canonicalCode === 'RESOURCE_EXHAUSTED') {
+            handlePossibleQuotaError(err);
+            throw err;
+          }
+          if (!readErr) readErr = err;
+        }
+      }
+
+      if (matchedDocIds.size === 0 && target.incidentDisplayId) {
+        try {
+          const qSec = await getDocs(
+            query(
+              collection(targetDb, 'quiz_attempts'),
+              where('securityIncidentId', '==', target.incidentDisplayId),
+              limit(5)
+            )
+          );
+          recordFirestoreTelemetry('read', Math.max(1, qSec.size), 'security:queryDeleteSecId');
+          qSec.forEach((d) => matchedDocIds.add(d.id));
+        } catch (err: any) {
+          const info = classifyFirestoreError(err);
+          if (info.canonicalCode === 'RESOURCE_EXHAUSTED') {
+            handlePossibleQuotaError(err);
+            throw err;
+          }
+          if (!readErr) readErr = err;
+        }
+      }
+    }
+
+    if (matchedDocIds.size === 0 && readErr) {
+      throw readErr;
+    }
+
+    return Array.from(matchedDocIds);
+  };
+
+  for (const target of targets) {
+    if (!target || !target.id) continue;
+    try {
+      const resolvedDocIds = await resolveAttemptDocIds(target);
+      for (const docId of resolvedDocIds) {
+        await deleteAttemptDocViaSdkOrRest(docId);
+      }
+      deletedIds.push(target.id);
+    } catch (err: any) {
+      handlePossibleQuotaError(err);
+      recordFirestoreErrorTelemetry(err, 'deleteSecurityIncidentsFromFirestore');
+      failed.push({
+        id: target.id,
+        error: getFriendlyFirestoreErrorMessage(err, 'delete security audit record')
+      });
+    }
+  }
+
+  if (deletedIds.length > 0) {
+    clearFirestoreQuotaExceeded();
+  }
+
+  return {
+    ok: failed.length === 0,
+    deletedIds,
+    failed,
+    error: failed[0]?.error
+  };
+}
 

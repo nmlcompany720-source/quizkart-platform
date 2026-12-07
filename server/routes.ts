@@ -12,6 +12,7 @@ import {
 } from './entryService.ts';
 import {
   recalculateContestRankings,
+  recalculateLiveContestEntries,
   getSanitizedLeaderboard,
   getEntryPayoutStatus
 } from './rankingEngine.ts';
@@ -22,6 +23,20 @@ import {
 import { allocateGlobalSequentialWithdrawalId } from './withdrawalSequenceService.ts';
 import { allocateGlobalSequentialSecurityIncidentIdServer } from './securityIncidentSequenceService.ts';
 import { allocateGlobalSequentialUserIdServer } from './userSequenceService.ts';
+import {
+  ensureUserReferralCodeServer,
+  validateReferralCodeServer,
+  markReferralClaimWindowClosedServer,
+  bindReferralRelationServer,
+  getReferralProgramConfigServer,
+  saveReferralProgramConfigServer,
+  evaluateReferralDepositEventServer,
+  approveReferralRewardServer,
+  rejectReferralRewardServer,
+  payReferralRewardServer,
+  listReferralAdminDataServer,
+  getUserReferralSummaryServer
+} from './referralService.ts';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import crypto from 'crypto';
 
@@ -440,6 +455,29 @@ apiRouter.post('/contests/:contestId/recalculate', async (req: Request, res: Res
     });
   } catch (error: any) {
     const msg = error?.message || 'Recalculation failed';
+    res.status(500).json({ error: msg });
+  }
+});
+
+/**
+ * POST /api/contests/:contestId/recalculate-live
+ * Authoritative server-side ranking & prize pool recalculation on live `contest_entries` collection.
+ */
+apiRouter.post('/contests/:contestId/recalculate-live', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { contestId } = req.params;
+    if (!contestId) {
+      res.status(400).json({ error: 'contestId is required' });
+      return;
+    }
+
+    const summary = await recalculateLiveContestEntries(contestId);
+    res.status(200).json({
+      success: true,
+      summary
+    });
+  } catch (error: any) {
+    const msg = error?.message || 'Live recalculation failed';
     res.status(500).json({ error: msg });
   }
 });
@@ -950,5 +988,358 @@ apiRouter.post('/admin/translate-questions-batch', async (req: Request, res: Res
 
   res.status(200).json({ ok: true, results });
 });
+
+// ---------------------------------------------------------------------------
+// REFERRAL PROGRAM ENDPOINTS (DISABLED PENDING LEGAL REVIEW FOR CASH REWARDS)
+// ---------------------------------------------------------------------------
+
+apiRouter.post('/referrals/ensure-code', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { uid, email, customUserId } = req.body || {};
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanCustomId = typeof customUserId === 'string' ? customUserId.trim() : '';
+
+    if (!cleanUid && !cleanEmail) {
+      res.status(400).json({
+        ok: false,
+        error: 'INVALID_ARGUMENT: uid or email is required.'
+      });
+      return;
+    }
+
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
+    const origin = host ? `${proto}://${host}` : undefined;
+
+    const result = await ensureUserReferralCodeServer({
+      uid: cleanUid,
+      email: cleanEmail,
+      customUserId: cleanCustomId,
+      origin
+    });
+
+    res.status(200).json({ ok: true, ...result });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      error: error?.message || 'Unable to ensure unique referral code.'
+    });
+  }
+});
+
+apiRouter.post('/referrals/validate-code', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { referralCode, candidateUid, candidateEmail, candidateMobile } = req.body || {};
+    if (typeof referralCode !== 'string' || !referralCode.trim()) {
+      res.status(400).json({
+        ok: false,
+        valid: false,
+        code: 'INVALID_CODE_FORMAT',
+        message: 'Please enter a referral code.'
+      });
+      return;
+    }
+
+    const result = await validateReferralCodeServer({
+      referralCode,
+      candidateUid: typeof candidateUid === 'string' ? candidateUid : undefined,
+      candidateEmail: typeof candidateEmail === 'string' ? candidateEmail : undefined,
+      candidateMobile: typeof candidateMobile === 'string' ? candidateMobile : undefined
+    });
+
+    res.status(result.valid ? 200 : 400).json({ ok: result.valid, ...result });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      valid: false,
+      message: error?.message || 'Unable to validate referral code.'
+    });
+  }
+});
+
+apiRouter.post('/referrals/close-claim-window', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { uid, email } = req.body || {};
+    const result = await markReferralClaimWindowClosedServer({
+      uid: typeof uid === 'string' ? uid : undefined,
+      email: typeof email === 'string' ? email : undefined
+    });
+    res.status(200).json({ ok: true, ...result });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      error: error?.message || 'Failed to finalize referral status.'
+    });
+  }
+});
+
+apiRouter.post('/referrals/bind', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const {
+      referralCode,
+      referredUid,
+      referredEmail,
+      referredMobile,
+      referredName,
+      isNewRegistration
+    } = req.body || {};
+    if (typeof referralCode !== 'string' || !referralCode.trim()) {
+      res.status(400).json({
+        ok: false,
+        bound: false,
+        error: 'INVALID_ARGUMENT: referralCode is required.'
+      });
+      return;
+    }
+
+    const result = await bindReferralRelationServer({
+      referralCode,
+      referredUid: typeof referredUid === 'string' ? referredUid : undefined,
+      referredEmail: typeof referredEmail === 'string' ? referredEmail : undefined,
+      referredMobile: typeof referredMobile === 'string' ? referredMobile : undefined,
+      referredName: typeof referredName === 'string' ? referredName : undefined,
+      isNewRegistration: Boolean(isNewRegistration)
+    });
+
+    if (
+      !result.bound &&
+      (result.code === 'SELF_REFERRAL_FORBIDDEN' ||
+        result.code === 'EXISTING_USER_CANNOT_CLAIM_REFERRAL' ||
+        result.code === 'DUPLICATE_ACCOUNT_REFERRAL_FORBIDDEN')
+    ) {
+      res.status(400).json({ ok: false, ...result });
+      return;
+    }
+
+    res.status(200).json({ ok: true, ...result });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      bound: false,
+      error: error?.message || 'Referral binding failed.'
+    });
+  }
+});
+
+apiRouter.get('/referrals/user-summary', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const uid = typeof req.query.uid === 'string' ? req.query.uid : undefined;
+    const email = typeof req.query.email === 'string' ? req.query.email : undefined;
+    if (!uid && !email) {
+      res.status(400).json({ ok: false, error: 'uid or email is required.' });
+      return;
+    }
+    const summary = await getUserReferralSummaryServer({ uid, email });
+    res.status(200).json({ ok: true, ...summary });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      error: error?.message || 'Unable to load user referral summary.'
+    });
+  }
+});
+
+apiRouter.get('/referrals/config', async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const config = await getReferralProgramConfigServer();
+    res.status(200).json({ ok: true, config });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      error: error?.message || 'Unable to load referral configuration.'
+    });
+  }
+});
+
+apiRouter.post('/admin/referral-config', async (req: Request, res: Response): Promise<void> => {
+  const authResult = await verifyAdminRequestAuth(req);
+  if (!authResult.authorized || !authResult.email) {
+    res.status(authResult.status).json({
+      ok: false,
+      code: authResult.code || 'UNAUTHENTICATED',
+      error: authResult.error || 'Admin authorization required.'
+    });
+    return;
+  }
+
+  try {
+    const { config, auditContext } = req.body || {};
+    if (!config || typeof config !== 'object' || !auditContext || typeof auditContext !== 'object') {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_ARGUMENT',
+        error: 'Valid config and auditContext payload required.'
+      });
+      return;
+    }
+
+    const saved = await saveReferralProgramConfigServer({
+      nextConfig: config,
+      auditContext: {
+        program:
+          auditContext.program === 'deposit_share' || auditContext.program === 'fixed_bonus'
+            ? auditContext.program
+            : 'system',
+        action: String(auditContext.action || 'Updated Referral Settings').slice(0, 160),
+        details: String(auditContext.details || '').slice(0, 400)
+      },
+      adminEmail: authResult.email
+    });
+
+    res.status(200).json({ ok: true, config: saved });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      error: error?.message || 'Failed to persist referral configuration.'
+    });
+  }
+});
+
+apiRouter.post('/referrals/evaluate-event', async (req: Request, res: Response): Promise<void> => {
+  const authResult = await verifyAdminRequestAuth(req);
+  if (!authResult.authorized) {
+    res.status(authResult.status).json({
+      ok: false,
+      code: authResult.code || 'UNAUTHENTICATED',
+      error: authResult.error || 'Admin authorization required to evaluate referral events.'
+    });
+    return;
+  }
+
+  try {
+    const { depositId } = req.body || {};
+    if (typeof depositId !== 'string' || !depositId.trim()) {
+      res.status(400).json({
+        ok: false,
+        error: 'INVALID_ARGUMENT: depositId is required.'
+      });
+      return;
+    }
+
+    const result = await evaluateReferralDepositEventServer(depositId.trim());
+    res.status(200).json({ ok: true, ...result });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      error: error?.message || 'Referral event evaluation failed.'
+    });
+  }
+});
+
+apiRouter.get('/referrals/admin/overview', async (req: Request, res: Response): Promise<void> => {
+  const authResult = await verifyAdminRequestAuth(req);
+  if (!authResult.authorized) {
+    res.status(authResult.status).json({
+      ok: false,
+      code: authResult.code || 'UNAUTHENTICATED',
+      error: authResult.error || 'Admin authorization required.'
+    });
+    return;
+  }
+
+  try {
+    const overview = await listReferralAdminDataServer();
+    res.status(200).json({ ok: true, ...overview });
+  } catch (error: any) {
+    res.status(500).json({
+      ok: false,
+      error: error?.message || 'Unable to load referral admin overview.'
+    });
+  }
+});
+
+apiRouter.post('/referrals/admin/approve-reward', async (req: Request, res: Response): Promise<void> => {
+  const authResult = await verifyAdminRequestAuth(req);
+  if (!authResult.authorized || !authResult.email) {
+    res.status(authResult.status).json({
+      ok: false,
+      code: authResult.code || 'UNAUTHENTICATED',
+      error: authResult.error || 'Admin authorization required.'
+    });
+    return;
+  }
+
+  try {
+    const { rewardId } = req.body || {};
+    if (typeof rewardId !== 'string' || !rewardId.trim()) {
+      res.status(400).json({ ok: false, error: 'rewardId is required.' });
+      return;
+    }
+    const reward = await approveReferralRewardServer({
+      rewardId: rewardId.trim(),
+      adminEmail: authResult.email
+    });
+    res.status(200).json({ ok: true, reward });
+  } catch (error: any) {
+    res.status(400).json({
+      ok: false,
+      error: error?.message || 'Unable to approve referral reward.'
+    });
+  }
+});
+
+apiRouter.post('/referrals/admin/reject-reward', async (req: Request, res: Response): Promise<void> => {
+  const authResult = await verifyAdminRequestAuth(req);
+  if (!authResult.authorized || !authResult.email) {
+    res.status(authResult.status).json({
+      ok: false,
+      code: authResult.code || 'UNAUTHENTICATED',
+      error: authResult.error || 'Admin authorization required.'
+    });
+    return;
+  }
+
+  try {
+    const { rewardId, reason } = req.body || {};
+    if (typeof rewardId !== 'string' || !rewardId.trim() || typeof reason !== 'string' || !reason.trim()) {
+      res.status(400).json({ ok: false, error: 'rewardId and reason are required.' });
+      return;
+    }
+    const reward = await rejectReferralRewardServer({
+      rewardId: rewardId.trim(),
+      adminEmail: authResult.email,
+      reason: reason.trim()
+    });
+    res.status(200).json({ ok: true, reward });
+  } catch (error: any) {
+    res.status(400).json({
+      ok: false,
+      error: error?.message || 'Unable to reject referral reward.'
+    });
+  }
+});
+
+apiRouter.post('/referrals/admin/pay-reward', async (req: Request, res: Response): Promise<void> => {
+  const authResult = await verifyAdminRequestAuth(req);
+  if (!authResult.authorized || !authResult.email) {
+    res.status(authResult.status).json({
+      ok: false,
+      code: authResult.code || 'UNAUTHENTICATED',
+      error: authResult.error || 'Admin authorization required.'
+    });
+    return;
+  }
+
+  try {
+    const { rewardId, paymentReference } = req.body || {};
+    if (typeof rewardId !== 'string' || !rewardId.trim()) {
+      res.status(400).json({ ok: false, error: 'rewardId is required.' });
+      return;
+    }
+    const result = await payReferralRewardServer({
+      rewardId: rewardId.trim(),
+      adminEmail: authResult.email,
+      paymentReference: typeof paymentReference === 'string' ? paymentReference : undefined
+    });
+    res.status(200).json({ ok: true, ...result });
+  } catch (error: any) {
+    res.status(400).json({
+      ok: false,
+      error: error?.message || 'Unable to pay referral reward.'
+    });
+  }
+});
+
 
 
